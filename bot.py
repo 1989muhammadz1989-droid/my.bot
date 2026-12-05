@@ -114,6 +114,14 @@ def get_db():
     conn.execute("PRAGMA temp_store=MEMORY;")
     return conn
 
+def generate_unique_ref_code(cursor) -> str:
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    while True:
+        code = "GLD" + "".join(random.choices(alphabet, k=8))
+        cursor.execute("SELECT 1 FROM users WHERE referral_code = ?", (code,))
+        if not cursor.fetchone():
+            return code
+
 def init_db():
     conn = get_db()
     cursor = conn.cursor()
@@ -128,6 +136,7 @@ def init_db():
             games_played INTEGER DEFAULT 0,
             total_spent REAL DEFAULT 0.0,
             referred_by INTEGER,
+            referral_code TEXT,
             referrals_count INTEGER DEFAULT 0,
             active_referrals_count INTEGER DEFAULT 0,
             referral_mode TEXT,
@@ -146,6 +155,7 @@ def init_db():
     existing_cols = [row[1] for row in cursor.execute("PRAGMA table_info(users)").fetchall()]
     cols_to_add = [
         ("referred_by", "INTEGER"),
+        ("referral_code", "TEXT"),
         ("referrals_count", "INTEGER DEFAULT 0"),
         ("active_referrals_count", "INTEGER DEFAULT 0"),
         ("referral_mode", "TEXT"),
@@ -167,6 +177,13 @@ def init_db():
 
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_phone ON users(phone);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_banned ON users(is_banned);")
+    cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_ref_code ON users(referral_code) WHERE referral_code IS NOT NULL;")
+
+    # تأمين رمز إحالة فريد لكل مستخدم حالي لا يحتوي على معرف حسابه
+    cursor.execute("SELECT user_id FROM users WHERE referral_code IS NULL OR referral_code = ''")
+    for row in cursor.fetchall():
+        new_code = generate_unique_ref_code(cursor)
+        cursor.execute("UPDATE users SET referral_code = ? WHERE user_id = ?", (new_code, row[0]))
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS settings (
@@ -446,21 +463,44 @@ def get_user(user_id: int):
     cursor = conn.cursor()
     cursor.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
     row = cursor.fetchone()
+    if row:
+        u = dict(row)
+        if not u.get("referral_code"):
+            new_code = generate_unique_ref_code(cursor)
+            cursor.execute("UPDATE users SET referral_code = ? WHERE user_id = ?", (new_code, user_id))
+            conn.commit()
+            u["referral_code"] = new_code
+        conn.close()
+        return u
+    conn.close()
+    return None
+
+def get_user_by_ref_code(ref_code: str):
+    if not ref_code:
+        return None
+    clean_code = ref_code.strip().upper()
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM users WHERE UPPER(referral_code) = ?", (clean_code,))
+    row = cursor.fetchone()
     conn.close()
     return dict(row) if row else None
 
 def save_user(user_data: dict):
     conn = get_db()
     cursor = conn.cursor()
+    ref_code = user_data.get("referral_code")
+    if not ref_code:
+        ref_code = generate_unique_ref_code(cursor)
     cursor.execute("""
         INSERT OR REPLACE INTO users (
             user_id, full_name, phone, balance, free_spins, games_played, total_spent,
-            referred_by, referrals_count, active_referrals_count, referral_mode,
+            referred_by, referral_code, referrals_count, active_referrals_count, referral_mode,
             is_verified, phone_verified, welcome_bonus_claimed, referral_credited,
             is_banned, captcha_answer, step, custom_boost, updated_at
         ) VALUES (
             ?, ?, ?, ?, ?, ?, ?,
-            ?, ?, ?, ?,
+            ?, ?, ?, ?, ?,
             ?, ?, ?, ?,
             ?, ?, ?, ?, CURRENT_TIMESTAMP
         )
@@ -473,6 +513,7 @@ def save_user(user_data: dict):
         int(user_data.get("games_played", 0)),
         float(user_data.get("total_spent", 0.0)),
         user_data.get("referred_by"),
+        ref_code,
         int(user_data.get("referrals_count", 0)),
         int(user_data.get("active_referrals_count", 0)),
         user_data.get("referral_mode"),
@@ -492,6 +533,10 @@ def create_user(user_id: int, full_name: str, referred_by=None, step="start"):
     existing = get_user(user_id)
     if existing:
         return existing
+    conn = get_db()
+    cursor = conn.cursor()
+    ref_code = generate_unique_ref_code(cursor)
+    conn.close()
     u = {
         "user_id": user_id,
         "full_name": full_name or "لاعب",
@@ -501,6 +546,7 @@ def create_user(user_id: int, full_name: str, referred_by=None, step="start"):
         "games_played": 0,
         "total_spent": 0.0,
         "referred_by": referred_by,
+        "referral_code": ref_code,
         "referrals_count": 0,
         "active_referrals_count": 0,
         "referral_mode": None,
@@ -649,7 +695,7 @@ async def notify_channel_withdrawal_status(bot, w: dict, status: str):
         logger.error(f"Error in notify_channel_withdrawal_status: {e}")
 
 # ----------------------------------------------------
-# 7. التفاعل والإشعارات والاشتراك الإجباري والبونص الترحيبي الصارم
+# 7. التفاعل والإشعارات والاشتراك الإجباري والبونص الترحيبي الصارم ونظام الإحالة
 # ----------------------------------------------------
 async def send_start_reaction(context: ContextTypes.DEFAULT_TYPE, chat_id: int, message_id: int):
     try:
@@ -708,41 +754,104 @@ async def notify_admins(context_or_bot, text: str, reply_markup=None):
         logger.error(f"Error notifying admins: {e}")
 
 async def process_referral_on_captcha_passed(user_id: int, context: ContextTypes.DEFAULT_TYPE):
+    """
+    عند اجتياز الكابتشا: يتم تسجيل الدعوة الأولية فقط (referrals_count) دون اعتبارها نشطة
+    ودون منح مكافأة الإحالة النشطة؛ لأن الإحالة تصبح نشطة فقط بعد إتمام أول عملية شحن ناجحة.
+    """
     try:
         u = get_user(user_id)
-        if not u or not u.get("referred_by") or u.get("referral_credited") == 1:
+        if not u or not u.get("referred_by") or u.get("referral_mode") == "joined_counted":
             return
 
         ref_id = u["referred_by"]
-        ref_reward_enabled = get_setting("referral_reward_enabled", "0") == "1"
-        ref_reward_amt = float(get_setting("referral_reward", "0")) if ref_reward_enabled else 0.0
-        ref_spin_enabled = get_setting("referral_spin_enabled", "1") == "1"
-
         ref_user = get_user(ref_id)
-        if ref_user:
+        if ref_user and ref_id != user_id:
             ref_user["referrals_count"] = ref_user.get("referrals_count", 0) + 1
-            ref_user["active_referrals_count"] = ref_user.get("active_referrals_count", 0) + 1
-            if ref_spin_enabled:
-                ref_user["free_spins"] = ref_user.get("free_spins", 0) + 1
-            if ref_reward_amt > 0:
-                ref_user["balance"] = ref_user.get("balance", 0.0) + ref_reward_amt
-                add_log(ref_id, f"مكافأة إحالة العميل {user_id}", ref_reward_amt)
             save_user(ref_user)
 
-        u["referral_credited"] = 1
+        u["referral_mode"] = "joined_counted"
         save_user(u)
+    except Exception as e:
+        logger.error(f"Error processing initial referral join: {e}")
+
+async def activate_referral_on_first_deposit(user_id: int, context: ContextTypes.DEFAULT_TYPE):
+    """
+    تفعيل الإحالة النشطة حصراً عند اعتماد أول عملية شحن للعميل المدعو عبر أي وسيلة شحن.
+    يُنفذ مرة واحدة فقط لكل عميل محال باستخدام قفل ذري في SQLite.
+    """
+    try:
+        conn = get_db()
+        cursor = conn.cursor()
+        cursor.execute("SELECT referred_by, referral_credited, full_name FROM users WHERE user_id = ?", (user_id,))
+        row = cursor.fetchone()
+        if not row:
+            conn.close()
+            return
+
+        ref_id = row["referred_by"]
+        already_credited = int(row["referral_credited"] or 0)
+        invited_name = row["full_name"] or "لاعب"
+
+        if not ref_id or int(ref_id) == int(user_id) or already_credited == 1:
+            conn.close()
+            return
+
+        cursor.execute(
+            """
+            UPDATE users
+            SET referral_credited = 1,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE user_id = ? AND referral_credited = 0
+            """,
+            (user_id,)
+        )
+        if cursor.rowcount == 0:
+            conn.commit()
+            conn.close()
+            return
+
+        ref_reward_enabled = get_setting("referral_reward_enabled", "0") == "1"
+        ref_reward_amt = float(get_setting("referral_reward", "50")) if ref_reward_enabled else 0.0
+        ref_spin_enabled = get_setting("referral_spin_enabled", "1") == "1"
+
+        spin_inc = 1 if ref_spin_enabled else 0
+        bal_inc = ref_reward_amt if ref_reward_amt > 0 else 0.0
+
+        cursor.execute(
+            """
+            UPDATE users
+            SET active_referrals_count = COALESCE(active_referrals_count, 0) + 1,
+                free_spins = COALESCE(free_spins, 0) + ?,
+                balance = COALESCE(balance, 0.0) + ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE user_id = ?
+            """,
+            (spin_inc, bal_inc, int(ref_id))
+        )
+        conn.commit()
+        conn.close()
+
+        if bal_inc > 0:
+            add_log(int(ref_id), f"مكافأة إحالة نشطة (أول شحن للعميل {user_id})", bal_inc)
 
         try:
-            ref_text = f"🎉 **إحالة ناجحة جديدة!**\n👤 **اللاعب:** {u['full_name']}\n🆔 **المعرف:** `{user_id}`\n✅ **اجتاز العميل سؤال الأمان بنجاح وتم احتساب الإحالة لحسابك!**"
-            if ref_spin_enabled:
+            ref_text = (
+                f"🔥 **أصبحت إحالتك نشطة الآن!**\n"
+                f"✨ ─────────────────── ✨\n"
+                f"👤 **العميل المدعو:** {invited_name}\n"
+                f"🆔 **المعرف:** `{user_id}`\n"
+                f"✅ **أتم أول عملية شحن ناجحة وتم احتسابه ضمن الإحالات النشطة!**"
+            )
+            if spin_inc > 0:
                 ref_text += "\n🎡 **حصلت على 1 لفة مجانية!**"
-            if ref_reward_amt > 0:
-                ref_text += f"\n💰 **حصلت على `{ref_reward_amt}` NPS مكافأة!**"
-            await context.bot.send_message(chat_id=ref_id, text=ref_text, parse_mode="Markdown")
+            if bal_inc > 0:
+                ref_text += f"\n💰 **حصلت على `{bal_inc:,.2f}` NPS مكافأة!**"
+            ref_text += "\n✨ ─────────────────── ✨"
+            await context.bot.send_message(chat_id=int(ref_id), text=ref_text, parse_mode="Markdown")
         except Exception:
             pass
     except Exception as e:
-        logger.error(f"Error processing referral: {e}")
+        logger.error(f"Error activating referral on first deposit: {e}")
 
 async def process_welcome_bonus(user_id: int, context: ContextTypes.DEFAULT_TYPE):
     """
@@ -768,7 +877,6 @@ async def process_welcome_bonus(user_id: int, context: ContextTypes.DEFAULT_TYPE
         if u.get("welcome_bonus_claimed", 0) == 1:
             return
 
-        # قفل ذري في SQLite لمنع أي تكرار مهما بلغت سرعة الضغطات المتزامنة
         conn = get_db()
         cursor = conn.cursor()
         cursor.execute(
@@ -835,7 +943,6 @@ async def run_background_broadcast(bot, admin_chat_id: int, user_ids: list, text
                 else:
                     BROADCAST_STATE["sent"] += 1
 
-            # إتاحة المجال لمعالجة تحديثات المستخدمين الآخرين ومنع تقييد تيليجرام
             await asyncio.sleep(0.8)
 
         await bot.send_message(
@@ -907,7 +1014,6 @@ def admin_wheel_algo_keyboard():
     return InlineKeyboardMarkup(keyboard)
 
 def admin_panel_keyboard():
-    """لوحة الإدارة العليا المنظمة: كل خانة في زر واحد رئيسي يفتح إعداداتها المخصصة"""
     maint_active = is_maintenance_active()
     maint_label = "وضع الصيانة: مغلق حالياً" if maint_active else "وضع الصيانة: البوت يعمل"
     maint_style = "danger" if maint_active else "success"
@@ -1065,10 +1171,17 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if not u:
             ref_id = None
-            if context.args and context.args[0].isdigit():
-                ref_id = int(context.args[0])
-                if ref_id == user.id:
-                    ref_id = None
+            if context.args:
+                raw_arg = context.args[0].strip()
+                # دعم الروابط المتقدمة عبر رمز الإحالة الفريد (لا ينتهي بمعرف الحساب)
+                ref_owner = get_user_by_ref_code(raw_arg)
+                if ref_owner and int(ref_owner["user_id"]) != int(user.id):
+                    ref_id = int(ref_owner["user_id"])
+                elif raw_arg.isdigit():
+                    # توافق خلفي مع المعرف الرقمي فقط إذا لم يكن مطابقاً لمعرف المستخدم نفسه
+                    cand = int(raw_arg)
+                    if cand != user.id:
+                        ref_id = cand
 
             u = create_user(user.id, user.full_name, referred_by=ref_id, step='captcha')
 
@@ -1310,14 +1423,8 @@ async def handle_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # 13. استخراج معلومات القناة تلقائياً من رابط أو رسالة محولة
 # ----------------------------------------------------
 async def resolve_channel_from_message(bot, message) -> tuple[str, str, str]:
-    """
-    يدعم:
-    1) تحويل منشور من قناة (Forward from channel)
-    2) إرسال رابط القناة مثل https://t.me/username أو @username أو ID رقمي -100...
-    """
     chat_obj = None
 
-    # 1. التحقق من الرسالة المحولة (توافق مع PTB v20.7+)
     fwd_origin = getattr(message, "forward_origin", None)
     if fwd_origin and getattr(fwd_origin, "chat", None):
         chat_obj = fwd_origin.chat
@@ -1338,12 +1445,10 @@ async def resolve_channel_from_message(bot, message) -> tuple[str, str, str]:
                 ch_link = getattr(chat_obj, "invite_link", "") or ""
         return ch_id, ch_title, ch_link
 
-    # 2. التحقق من النص (رابط فقط أو معرف)
     raw = (message.text or message.caption or "").strip()
     if not raw:
         raise ValueError("empty_input")
 
-    # استخراج المعرف من رابط t.me/username
     m_user = re.search(r'(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/([a-zA-Z0-9_]{4,})(?:/)?(?:\?.*)?$', raw)
     if m_user and not raw.startswith("https://t.me/+") and "/joinchat/" not in raw:
         uname = m_user.group(1)
@@ -1398,7 +1503,6 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
 
         step = u.get("step", "main")
 
-        # معالجة إضافة قناة إجبارية (تدعم تحويل منشور أو إرسال رابط فقط)
         if is_admin_user(user.id) and step == "adm_input_add_channel":
             try:
                 ch_id, ch_title, ch_link = await resolve_channel_from_message(context.bot, message)
@@ -2045,6 +2149,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                         f"🎯 **حظ العميل الإضافي:** `+{t_user.get('custom_boost', 0.0)}%`\n"
                         f"🎮 **عدد الألعاب الملعوبة:** `{t_user.get('games_played', 0)}` لعبة\n"
                         f"💸 **إجمالي الإنفاق:** `{t_user.get('total_spent', 0.0):,.2f}` NPS\n"
+                        f"🔑 **رمز الإحالة الفريد:** `{t_user.get('referral_code', '')}`\n"
                         f"👥 **عدد الإحالات:** `{t_user.get('referrals_count', 0)}` (النشطة: `{t_user.get('active_referrals_count', 0)}`)\n"
                         f"🔗 **تم إحالته بواسطة:** {ref_str}\n"
                         f"🚫 **الحالة:** {banned_str}\n"
@@ -2658,16 +2763,14 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             refs = u.get("referrals_count", 0)
             active_refs = u.get("active_referrals_count", 0)
             ver = "🟢 موثق" if u.get("is_verified") else "🔴 غير موثق"
-            phone_str = u.get("phone") or "غير مسجل"
 
             text = (
                 f"📌 **الملف الشخصي للعميل 📊**\n"
                 f"✨ ─────────────────── ✨\n"
                 f"👤 **الاسم:** {u.get('full_name', 'لاعب')}\n"
                 f"🆔 **المعرف:** `{user.id}`\n"
-                f"📱 **رقم الهاتف:** `{phone_str}`\n"
-                f"🛡️ **حالة التوثيق:** {ver}\n"
                 f"💰 **الرصيد الحالي:** `{bal:,.2f}` NPS\n"
+                f"🛡️ **حالة التوثيق:** {ver}\n"
                 f"🎡 **اللفات المجانية:** `{spins}` لفة\n"
                 f"🎯 **حظك الإضافي:** `+{u.get('custom_boost', 0.0)}%`\n"
                 f"🎮 **الألعاب الملعوبة:** `{games}`\n"
@@ -2678,11 +2781,40 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             await query.edit_message_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]]))
             return
 
-        if data == "btn_referral":
+        if data == "btn_referral" or data == "regen_ref_code":
+            if data == "regen_ref_code":
+                conn = get_db()
+                cursor = conn.cursor()
+                new_code = generate_unique_ref_code(cursor)
+                cursor.execute("UPDATE users SET referral_code = ? WHERE user_id = ?", (new_code, user.id))
+                conn.commit()
+                conn.close()
+                u["referral_code"] = new_code
+
+            ref_code = u.get("referral_code")
+            if not ref_code:
+                conn = get_db()
+                cursor = conn.cursor()
+                ref_code = generate_unique_ref_code(cursor)
+                cursor.execute("UPDATE users SET referral_code = ? WHERE user_id = ?", (ref_code, user.id))
+                conn.commit()
+                conn.close()
+                u["referral_code"] = ref_code
+
             bot_me = await context.bot.get_me()
-            ref_link = f"https://t.me/{bot_me.username}?start={user.id}"
+            ref_link = f"https://t.me/{bot_me.username}?start={ref_code}"
             refs = u.get("referrals_count", 0)
             active_refs = u.get("active_referrals_count", 0)
+            pending_refs = max(0, refs - active_refs)
+
+            if active_refs >= 25:
+                tier_name = "👑 شريك ذهبي VIP"
+            elif active_refs >= 10:
+                tier_name = "💎 سفير متقدم"
+            elif active_refs >= 3:
+                tier_name = "⚡ مبادر نشط"
+            else:
+                tier_name = "🌱 مبتدئ"
 
             ref_reward_enabled = get_setting("referral_reward_enabled", "0") == "1"
             ref_reward_amt = float(get_setting("referral_reward", "50")) if ref_reward_enabled else 0.0
@@ -2692,23 +2824,30 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             if ref_spin_enabled:
                 rew_str.append("🎡 1 لفة مجانية")
             if ref_reward_amt > 0:
-                rew_str.append(f"💰 `{ref_reward_amt}` NPS")
+                rew_str.append(f"💰 `{ref_reward_amt:,.2f}` NPS")
 
-            rewards_desc = " + ".join(rew_str) if rew_str else "لا يوجد بونص حالياً"
+            rewards_desc = " + ".join(rew_str) if rew_str else "مكافآت الإحالة النشطة"
 
             text = (
-                f"🎯 **نظام الإحالة ودعوة الأصدقاء 🚀**\n"
+                f"🎯 **نظام الإحالة المتطور ودعوة الأصدقاء 🚀**\n"
                 f"✨ ─────────────────── ✨\n"
+                f"🏅 **رتبتك الحالية:** {tier_name}\n"
+                f"🔐 **كود دعوتك الخاص:** `{ref_code}`\n"
                 f"🔗 **رابط الإحالة الخاص بك:**\n`{ref_link}`\n\n"
-                f"🎁 **مكافأة كل صديق ينضم عبر رابطك:**\n{rewards_desc}\n\n"
-                f"📊 **إحصائيات الإحالات:**\n"
+                f"📌 **آلية الإحالة النشطة:**\n"
+                f"• لا تُعتبر الإحالة نشطة بمجرد الانضمام.\n"
+                f"• تصبح الإحالة **نشطة** وتُمنح مكافأتها بعد إتمام الصديق **أول عملية شحن ناجحة** عبر أي وسيلة شحن.\n\n"
+                f"🎁 **مكافأة كل إحالة نشطة:**\n{rewards_desc}\n\n"
+                f"📊 **إحصائيات إحالاتك:**\n"
                 f"👥 إجمالي المدعوين: `{refs}`\n"
-                f"🟢 الإحالات النشطة: `{active_refs}`\n"
+                f"🟢 الإحالات النشطة (بعد أول شحن): `{active_refs}`\n"
+                f"⏳ بانتظار أول شحن: `{pending_refs}`\n"
                 f"✨ ─────────────────── ✨"
             )
             kb = InlineKeyboardMarkup([
-                [make_btn("مشاركة الرابط", style="success", url=f"https://t.me/share/url?url={ref_link}&text=انضم%20إلى%20بوت%20Golden%20Games%20واحصل%20على%20مكافآت%20مذهلة!")],
-                [make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]
+                [make_btn("مشاركة الرابط المميز", style="success", url=f"https://t.me/share/url?url={ref_link}&text=انضم%20إلى%20بوت%20Golden%20Games%20واحصل%20على%20مكافآت%20مذهلة!")],
+                [make_btn("توليد رابط إحالة جديد", style="primary", callback_data="regen_ref_code")],
+                [make_btn("القائمة الرئيسية", style="danger", callback_data="back_to_main")]
             ])
             await query.edit_message_text(text, parse_mode="Markdown", reply_markup=kb)
             return
@@ -2813,7 +2952,13 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
                 conn.close()
 
+                # تفعيل الإحالة النشطة واحتساب مكافآتها بعد إتمام أول عملية شحن ناجحة
+                await activate_referral_on_first_deposit(dep_user_id, context)
+
                 await notify_channel_deposit_status(context.bot, dep_dict, "approved")
+
+                updated_target = get_user(dep_user_id)
+                new_bal = updated_target["balance"] if updated_target else 0.0
 
                 try:
                     await context.bot.send_message(
@@ -2823,7 +2968,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                             f"💰 **المبلغ المضاف:** `{dep_amount:,.2f}` NPS\n"
                             f"🎁 **البونص الإضافي:** `{bonus_amt:,.2f}` NPS\n"
                             f"💳 **إجمالي الرصيد المضاف تلقائياً:** `{total_credit:,.2f}` NPS\n"
-                            f"📈 **رصيدك الحالي:** `{target_user['balance']:,.2f}` NPS"
+                            f"📈 **رصيدك الحالي:** `{new_bal:,.2f}` NPS"
                         ),
                         parse_mode="Markdown"
                     )
@@ -3002,16 +3147,16 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             if data == "adm_active_referrals":
                 conn = get_db()
                 cursor = conn.cursor()
-                cursor.execute("SELECT user_id, full_name, referrals_count, active_referrals_count FROM users WHERE referrals_count > 0 ORDER BY referrals_count DESC LIMIT 15")
+                cursor.execute("SELECT user_id, full_name, referrals_count, active_referrals_count FROM users WHERE referrals_count > 0 OR active_referrals_count > 0 ORDER BY active_referrals_count DESC, referrals_count DESC LIMIT 15")
                 rows = cursor.fetchall()
                 conn.close()
 
                 if not rows:
-                    txt = "👥 **لا توجد إحالات نشطة حالياً.**"
+                    txt = "👥 **لا توجد إحالات مسجلة حالياً.**"
                 else:
                     txt = "👥 **قائمة أعضاء الإحالات النشطة الأكثر استخداماً 📊:**\n✨ ─────────────────── ✨\n"
                     for r in rows:
-                        txt += f"👤 {r['full_name']} (`{r['user_id']}`)\n👥 الإجمالي: `{r['referrals_count']}` | 🟢 النشطة: `{r['active_referrals_count']}`\n\n"
+                        txt += f"👤 {r['full_name']} (`{r['user_id']}`)\n👥 المدعوون: `{r['referrals_count']}` | 🟢 النشطة (بعد الشحن): `{r['active_referrals_count']}`\n\n"
                     txt += "✨ ─────────────────── ✨\nلصرف مستحقات إحالة يدوي أرسل: `المعرف المبلغ`"
 
                 kb = InlineKeyboardMarkup([
