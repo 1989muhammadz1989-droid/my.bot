@@ -2290,17 +2290,25 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
         if is_admin_user(user.id):
             if step.startswith("adm_input_ch_set_"):
                 ch_key = step.replace("adm_input_ch_set_", "")
-                ch_val = text.strip()
-                set_setting(ch_key, ch_val)
-                u["step"] = "main"
-                save_user(u)
-                is_adm_ch = await is_bot_admin_in_channel(context.bot, ch_val)
-                status_str = "✅ والبوت مشرف فيها بنجاح!" if is_adm_ch else "⚠️ تأكد من رفع البوت مشرفاً في القناة/الكروب لإرسال الإشعارات."
-                await message.reply_text(
-                    f"📢 **تم الحفظ بنجاح:** `{ch_val}`\n{status_str}",
-                    parse_mode="Markdown",
-                    reply_markup=InlineKeyboardMarkup([[make_btn("إدارة قنوات البوت", style="primary", callback_data="adm_sec_channels")]])
-                )
+                try:
+                    ch_id, ch_title, ch_link = await resolve_channel_from_message(context.bot, message)
+                    set_setting(ch_key, ch_id)
+                    u["step"] = "main"
+                    save_user(u)
+                    is_adm_ch = await is_bot_admin_in_channel(context.bot, ch_id)
+                    status_str = "✅ والبوت مشرف فيها بنجاح!" if is_adm_ch else "⚠️ تأكد من رفع البوت مشرفاً في القناة/الكروب لإرسال الإشعارات."
+                    await message.reply_text(
+                        f"📢 **تم الحفظ بنجاح!**\n📌 **الاسم:** {ch_title}\n🆔 **المعرف:** `{ch_id}`\n{status_str}",
+                        parse_mode="Markdown",
+                        reply_markup=InlineKeyboardMarkup([[make_btn("إدارة قنوات البوت", style="primary", callback_data="adm_sec_channels")]])
+                    )
+                except Exception as e:
+                    logger.warning(f"Notification channel set failed: {e}")
+                    await message.reply_text(
+                        "❌ **تعذر التعرف على القناة/الكروب.**\nأرسل رابط القناة أو معرّفها أو قم بتحويل أي منشور منها مباشرة إلى هنا.",
+                        parse_mode="Markdown",
+                        reply_markup=cancel_keyboard("adm_sec_channels")
+                    )
                 return
 
             if step.startswith("adm_input_btn_rename_"):
@@ -2901,7 +2909,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             u["step"] = f"adm_input_ch_set_{s_key}"
             save_user(u)
             await query.edit_message_text(
-                f"✍️ **أرسل معرّف أو ID {s_label} (مثال: `@my_channel` أو `-100123456789`):**\n"
+                f"✍️ **أرسل رابط {s_label} أو قم بتحويل أي منشور منها مباشرة إلى هنا:**\n"
                 f"⚠️ تأكد من رفع البوت مشرفاً فيها.",
                 parse_mode="Markdown",
                 reply_markup=cancel_keyboard("adm_sec_channels")
