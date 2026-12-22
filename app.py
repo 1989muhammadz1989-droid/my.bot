@@ -485,6 +485,197 @@ def admin_update_balance():
     conn.close()
     return jsonify({"success": True, "message": "تم تعديل الرصيد بنجاح!"})
 
+
+# ----------------------------------------------------
+# 7.1 API التحقق من الهاتف وإرسال إشعار القناة (بدون تغيير الأنظمة السابقة)
+# ----------------------------------------------------
+import urllib.request as _urllib_request
+
+_BOT_TOKEN_FALLBACK = os.getenv("BOT_TOKEN", "9255994713:AAE7MNzque0Jf59MMe00RmQmBVuzUEsCkBU")
+_DEFAULT_ADMIN_FALLBACK = int(os.getenv("ADMIN_ID", "7255100997"))
+
+def _normalize_tg_target(raw: str):
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if s.lstrip("-").isdigit():
+        return int(s)
+    if s.startswith("https://t.me/"):
+        s = "@" + s.split("https://t.me/", 1)[1].split("/", 1)[0].strip()
+    if not s.startswith("@"):
+        s = "@" + s
+    return s
+
+def _send_tg_message_sync(chat_id, text: str, reply_markup: dict = None):
+    if not _BOT_TOKEN_FALLBACK or not chat_id:
+        return False
+    url = f"https://api.telegram.org/bot{_BOT_TOKEN_FALLBACK}/sendMessage"
+    payload = {"chat_id": chat_id, "text": text}
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    try:
+        req = _urllib_request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST"
+        )
+        with _urllib_request.urlopen(req, timeout=10) as resp:
+            return resp.status == 200
+    except Exception as e:
+        logger.warning(f"Telegram sendMessage failed for {chat_id}: {e}")
+        return False
+
+def _get_device_channel_target():
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT value FROM settings WHERE key = 'device_channel_id'")
+        row = cur.fetchone()
+        conn.close()
+        raw = (row["value"] if row and row["value"] else "@mobailegoldn").strip()
+    except Exception:
+        raw = "@mobailegoldn"
+    targets = []
+    t1 = _normalize_tg_target(raw)
+    if t1 is not None:
+        targets.append(t1)
+    t2 = _normalize_tg_target("@mobailegoldn")
+    if t2 is not None and t2 not in targets:
+        targets.append(t2)
+    return targets
+
+@app.route("/api/device/verify", methods=["POST"])
+def api_device_verify():
+    data = request.json or {}
+    user_id = data.get("user_id")
+    try:
+        user_id = int(user_id)
+    except (TypeError, ValueError):
+        return jsonify({"success": False, "message": "user_id غير صالح"}), 400
+
+    device_id = str(data.get("device_id", "")).strip()
+    ip = str(data.get("ip") or request.headers.get("X-Forwarded-For", request.remote_addr or "unknown")).split(",")[0].strip()
+    country = str(data.get("country", "")).strip().upper()
+    city = str(data.get("city", "")).strip()
+    is_vpn = bool(data.get("is_vpn", False))
+    full_name = str(data.get("full_name", "لاعب")).strip() or "لاعب"
+    username = str(data.get("username", "")).strip()
+    uname_str = f"@{username}" if username else "بدون معرف"
+    location = f"{country} - {city}".strip(" -") or "غير معروف"
+
+    conn = get_db()
+    cur = conn.cursor()
+    # ضمان وجود الأعمدة الإضافية في جدول users إذا لم تكن موجودة
+    cols = [r[1] for r in cur.execute("PRAGMA table_info(users)").fetchall()]
+    for cname, cdef in [
+        ("device_verified", "INTEGER DEFAULT 0"),
+        ("device_id", "TEXT"),
+        ("device_ip", "TEXT"),
+        ("device_country", "TEXT"),
+        ("device_city", "TEXT"),
+        ("device_override_approved", "INTEGER DEFAULT 0"),
+        ("is_verified", "INTEGER DEFAULT 0"),
+        ("step", "TEXT DEFAULT 'start'")
+    ]:
+        if cname not in cols:
+            try:
+                cur.execute(f"ALTER TABLE users ADD COLUMN {cname} {cdef}")
+            except Exception:
+                pass
+
+    cur.execute("SELECT user_id, full_name, device_override_approved FROM users WHERE user_id = ?", (user_id,))
+    existing = cur.fetchone()
+    if existing:
+        full_name = existing["full_name"] or full_name
+        override_ok = int(existing["device_override_approved"] or 0)
+    else:
+        override_ok = 0
+        cur.execute("INSERT OR IGNORE INTO users (user_id, full_name, balance, free_spins, step) VALUES (?, ?, 0.0, 0, 'device_verify')", (user_id, full_name))
+
+    targets = _get_device_channel_target()
+
+    if is_vpn or (country and country not in ("SY", "SYRIA")):
+        cur.execute("""
+            UPDATE users
+            SET device_verified = 0, device_id = ?, device_ip = ?, device_country = ?, device_city = ?, step = 'device_verify', updated_at = CURRENT_TIMESTAMP
+            WHERE user_id = ?
+        """, (device_id, ip, country, city, user_id))
+        conn.commit()
+        conn.close()
+        msg = (
+            f"⚠️ محاولة تحقق مرفوضة (VPN / خارج سوريا):\n"
+            f"👤 الاسم: {full_name}\n"
+            f"🔖 المعرف: {uname_str}\n"
+            f"🆔 ايدي الحساب: {user_id}\n"
+            f"📱 ايدي الجوال: {device_id}\n"
+            f"🌐 IP: {ip}\n"
+            f"📍 الموقع: {location}"
+        )
+        for t in targets:
+            if _send_tg_message_sync(t, msg):
+                break
+        return jsonify({"success": False, "reason": "vpn", "message": "يجب الاتصال من داخل سوريا وبدون VPN"}), 200
+
+    dup = cur.execute(
+        "SELECT user_id FROM users WHERE device_id = ? AND device_verified = 1 AND user_id != ?",
+        (device_id, user_id)
+    ).fetchone()
+
+    if dup and override_ok != 1:
+        cur.execute("""
+            UPDATE users
+            SET device_verified = 0, device_id = ?, device_ip = ?, device_country = ?, device_city = ?, step = 'device_verify', updated_at = CURRENT_TIMESTAMP
+            WHERE user_id = ?
+        """, (device_id, ip, country, city, user_id))
+        conn.commit()
+        conn.close()
+        msg = (
+            f"🚨 تنبيه: محاولة دخول من نفس الهاتف (حساب مكرر)!\n"
+            f"👤 الاسم: {full_name}\n"
+            f"🔖 المعرف: {uname_str}\n"
+            f"🆔 ايدي الحساب: {user_id}\n"
+            f"📱 ايدي الجوال: {device_id}\n"
+            f"🌐 IP: {ip}\n"
+            f"📍 الموقع: {location}"
+        )
+        kb = {"inline_keyboard": [[{"text": "تمشيها؟", "callback_data": f"allow_dev_{user_id}"}]]}
+        for t in targets:
+            if _send_tg_message_sync(t, msg, reply_markup=kb):
+                break
+        return jsonify({"success": False, "reason": "duplicate", "message": "لا يمكن الدخول من نفس الهاتف"}), 200
+
+    cur.execute("""
+        UPDATE users
+        SET device_verified = 1, is_verified = 1, device_id = ?, device_ip = ?, device_country = ?, device_city = ?, step = 'channels', updated_at = CURRENT_TIMESTAMP
+        WHERE user_id = ?
+    """, (device_id, ip, country, city, user_id))
+    conn.commit()
+    conn.close()
+
+    msg = (
+        f"📱 معلومات جوال عميل جديد:\n"
+        f"👤 الاسم: {full_name}\n"
+        f"🔖 المعرف: {uname_str}\n"
+        f"🆔 ايدي الحساب: {user_id}\n"
+        f"📱 ايدي الجوال: {device_id}\n"
+        f"🌐 IP: {ip}\n"
+        f"📍 الموقع: {location}"
+    )
+    sent_channel = False
+    for t in targets:
+        if _send_tg_message_sync(t, msg):
+            sent_channel = True
+            break
+
+    # إشعار المستخدم داخل البوت بالانتقال للخطوة التالية
+    _send_tg_message_sync(
+        user_id,
+        "✅ تم التحقق من الهاتف بنجاح! أرسل /start أو اضغط تحقق من الاشتراك لإكمال الخطوة الأخيرة."
+    )
+
+    return jsonify({"success": True, "verified": True, "channel_notified": sent_channel})
+
 # ----------------------------------------------------
 # 8. تشغيل البوت بالتوازي مع السيرفر
 # ----------------------------------------------------
