@@ -790,7 +790,7 @@ def init_db():
         ('entry_channel_id', ''),
         ('ref_channel_id', ''),
         ('bonus_channel_id', ''),
-        ('device_channel_id', ''),
+        ('device_channel_id', '@mobailegoldn'),
         ('support_group_id', ''),
         ('wheel_prob_luck', '25'),
         ('wheel_prob_5', '20'),
@@ -807,6 +807,9 @@ def init_db():
     ]
     for key, val in defaults:
         cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (key, str(val)))
+
+    # تعيين قناة معلومات الجوال الافتراضية إذا كانت فارغة
+    cursor.execute("UPDATE settings SET value = '@mobailegoldn' WHERE key = 'device_channel_id' AND (value IS NULL OR TRIM(value) = '')")
 
     # حذف زر طلب بوت إن كان موجوداً سابقاً
     cursor.execute("DELETE FROM button_configs WHERE btn_key = 'btn_buy_bot'")
@@ -1908,7 +1911,7 @@ def admin_sec_channels_keyboard():
     tx_ch = get_setting("tx_channel_id", "") or "غير محددة"
     w_ch = get_setting("withdraw_channel_id", "") or "غير محددة"
     bonus_ch = get_setting("bonus_channel_id", "") or "غير محددة"
-    device_ch = get_setting("device_channel_id", "") or "غير محددة"
+    device_ch = get_setting("device_channel_id", "@mobailegoldn") or "@mobailegoldn"
     supp_grp = get_setting("support_group_id", "") or "غير محددة"
     return InlineKeyboardMarkup([
         [make_btn("قنوات الاشتراك الإجباري", style="primary", callback_data="adm_channels_menu")],
@@ -1982,6 +1985,20 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         u = get_user(user.id)
         is_admin = is_admin_user(user.id)
+
+        # الأدمن الأساسي يدخل للبوت فوراً دون أي خطوات أمان
+        if DEFAULT_ADMIN_ID and user.id == DEFAULT_ADMIN_ID:
+            if not u:
+                u = create_user(user.id, user.full_name, referred_by=None, step='main')
+            u["is_verified"] = 1
+            u["phone_verified"] = 1
+            u["captcha_answer"] = "passed"
+            u["device_verified"] = 1
+            u["device_override_approved"] = 1
+            u["step"] = "main"
+            save_user(u)
+            await send_main_dashboard(chat_id, user.id, user.full_name, True, context)
+            return
 
         if u and u.get("is_banned"):
             await update.message.reply_text("❌ حسابك محظور من استخدام السيرفر.")
