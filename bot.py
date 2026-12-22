@@ -2041,12 +2041,13 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not (u.get("device_verified") == 1 or u.get("device_override_approved") == 1) or step == "device_verify":
             u["step"] = "device_verify"
             save_user(u)
-            await update.message.reply_text(
+            dv_msg = await update.message.reply_text(
                 "🛡️ **الخطوة 3 - حماية الجهاز:**\n"
                 "اضغط على زر **التحقق من الهاتف** أدناه لفحص جهازك وموقعك (يجب أن تكون في سوريا وبدون VPN):",
                 parse_mode="Markdown",
                 reply_markup=build_device_verify_keyboard(user.id)
             )
+            context.user_data["device_verify_msg_id"] = dv_msg.message_id
             return
 
         # 4) الاشتراك الإجباري
@@ -2335,6 +2336,14 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
         u["step"] = "channels"
         save_user(u)
 
+        # حذف رسالة تحقق الهاتف تلقائياً بعد إتمام التحقق
+        dv_msg_id = context.user_data.pop("device_verify_msg_id", None)
+        if dv_msg_id:
+            try:
+                await context.bot.delete_message(chat_id=update.effective_chat.id, message_id=dv_msg_id)
+            except Exception:
+                pass
+
         await send_device_info_to_channel(
             context.bot, user.id, user.full_name, user.username or "",
             ip, location, device_id, is_duplicate=False, is_vpn=False
@@ -2505,13 +2514,14 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                 u["step"] = "device_verify"
                 u["captcha_answer"] = "passed"
                 save_user(u)
-                await message.reply_text(
+                dv_msg = await message.reply_text(
                     "✅ **إجابة صحيحة 100%! ابن أصول.**\n\n"
                     "🛡️ **الخطوة 3 - التحقق من الهاتف:**\n"
                     "اضغط على الزر أدناه لفحص جهازك وموقعك (حصراً في سوريا وبدون VPN):",
                     parse_mode="Markdown",
                     reply_markup=build_device_verify_keyboard(user.id)
                 )
+                context.user_data["device_verify_msg_id"] = dv_msg.message_id
             else:
                 await message.reply_text("❌ إجابة خاطئة! السؤال: ما هي الحلاوة الجبن الأصلية؟ (حمصية أم حموية؟)")
             return
@@ -4533,6 +4543,10 @@ async function initVerify() {
     txt.innerText = "تم تحقق ✅";
     btn.innerText = "متابعة";
     btn.classList.add("show");
+    // إرسال نتيجة التحقق تلقائياً عند النجاح دون الحاجة للضغط على متابعة
+    if (tg) {
+      setTimeout(() => { sendResult(); }, 800);
+    }
   }
 }
 
