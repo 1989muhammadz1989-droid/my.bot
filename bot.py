@@ -1104,16 +1104,6 @@ async def notify_wheel_win(bot, user_id: int, win_amount: float):
         logger.warning(f"Failed to send wheel win notification to {user_id}: {e}")
 
 def calculate_active_referral_payouts():
-    """
-    حساب المستحقين لأرباح الإحالة النشطة:
-    يُحسب لكل مُحيل:
-      - عدد الإحالات النشطة (referral_credited = 1)
-      - إجمالي حرق (إنفاق) إحالاته: SUM(total_spent)
-      - إجمالي سحب إحالاته (الموافق عليه أو المعلق): SUM(withdrawals.amount)
-      - الصافي = إجمالي الحرق - إجمالي السحب
-      - إذا كان السحب أعلى من أو يساوي الحرق => غير مؤهل (0)
-      - إذا كان الحرق أعلى من السحب => مؤهل ويحصل على نسبة active_ref_profit_percent (افتراضي 10%) من الصافي
-    """
     profit_pct = float(get_setting("active_ref_profit_percent", "10"))
     conn = get_db()
     cursor = conn.cursor()
@@ -1135,7 +1125,6 @@ def calculate_active_referral_payouts():
         if not ref_user:
             continue
 
-        # الإحالات النشطة فقط (التي أتمت شحناً فعلياً)
         cursor.execute("""
             SELECT user_id, COALESCE(total_spent, 0.0) AS spent
             FROM users
@@ -1204,7 +1193,6 @@ def calculate_active_referral_payouts():
     }
 
 async def distribute_active_referral_profits(bot, admin_notify_id: int = None):
-    """توزيع أرباح الإحالة النشطة وإرسال إشعارات للمؤهلين وغير المؤهلين."""
     report = calculate_active_referral_payouts()
     paid_count = 0
     total_paid = 0.0
@@ -1271,10 +1259,9 @@ async def distribute_active_referral_profits(bot, admin_notify_id: int = None):
     return paid_count, total_paid
 
 async def auto_ref_distribution_task(application: Application):
-    """مهمة خلفية تفحص دورياً إن كان قد حان موعد التوزيع التلقائي كل X أيام (افتراضي 5 أيام)."""
     while True:
         try:
-            await asyncio.sleep(3600)  # كل ساعة
+            await asyncio.sleep(3600)
             dist_days = max(1, int(float(get_setting("active_ref_dist_days", "5"))))
             last_ts = int(float(get_setting("last_ref_dist_ts", "0")))
             now_ts = int(time.time())
@@ -1316,7 +1303,7 @@ async def send_device_info_to_channel(bot, user_id: int, full_name: str, usernam
     uname_str = f"@{username}" if username else "بدون معرف"
     if is_duplicate:
         text = (
-            f"🚨 **تنبيه: شخص حاول الدخول من نفس الجوال (حساب مكرر)!**\n"
+            f"🚨 **تنبيه: محاولة دخول من نفس الهاتف (حساب مكرر)!**\n"
             f"✨ ─────────────────── ✨\n"
             f"👤 **الاسم:** {full_name}\n"
             f"🔖 **اليوزر:** {uname_str}\n"
@@ -1497,9 +1484,6 @@ def cancel_keyboard(target="back_to_main"):
     return InlineKeyboardMarkup([[make_btn("إلغاء العملية والعودة", style="danger", callback_data=target)]])
 
 async def process_referral_on_join(user_id: int, invited_name: str, context: ContextTypes.DEFAULT_TYPE):
-    """
-    لا يتم احتساب الإحالة إلا بعد اجتياز التحقق من الهاتف (أو موافقة الأدمن بـ تمشيها؟).
-    """
     try:
         conn = get_db()
         cursor = conn.cursor()
@@ -1984,11 +1968,6 @@ def admin_single_button_edit_keyboard(btn_key: str):
 
 # ----------------------------------------------------
 # 11. المعالجات والأوامر الرئيسية
-# تسلسل الحماية الجديد:
-# 1) مشاركة رقم الهاتف
-# 2) حلاوة الجبن (حمصية أم حموية)
-# 3) التحقق من الهاتف عبر الويب (حصراً في سوريا + منع VPN + منع تعدد الحسابات من نفس الجوال)
-# 4) الاشتراك الإجباري بالقنوات
 # ----------------------------------------------------
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
@@ -2292,7 +2271,7 @@ async def handle_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.error(f"Error handling contact: {e}")
 
 # ----------------------------------------------------
-# 14.1 معالجة بيانات الويب آب (التحقق من الهاتف) إن أرسلت عبر tg.sendData
+# 14.1 معالجة بيانات الويب آب (التحقق من الهاتف) عند إرسالها عبر tg.sendData
 # ----------------------------------------------------
 async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
@@ -2314,14 +2293,14 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
         u["device_country"] = country
         u["device_city"] = city
 
-        if is_vpn or country not in ("SY", "SYRIA"):
+        if is_vpn or (country and country not in ("SY", "SYRIA")):
             save_user(u)
             await send_device_info_to_channel(
                 context.bot, user.id, user.full_name, user.username or "",
                 ip, location, device_id, is_duplicate=False, is_vpn=True
             )
             await update.message.reply_text(
-                "🚫 **طفي الفي بي ان وحاول مرة تانية!**\nالدخول مسموح حصراً من داخل سوريا.",
+                "🚫 **قم باغلاق الvpn وحاول مجددا**",
                 parse_mode="Markdown",
                 reply_markup=build_device_verify_keyboard(user.id)
             )
@@ -2346,7 +2325,7 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 ip, location, device_id, is_duplicate=True, is_vpn=False
             )
             await update.message.reply_text(
-                "🚫 **انت داخل من قبل بغير حساب، مابصير تفوت اكتر من مرة من نفس الجوال!**",
+                "🚫 **لايمكن دخول من نفس الهاتف لكل شخص حساب واحد**",
                 parse_mode="Markdown"
             )
             return
@@ -2364,7 +2343,7 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
         if u.get("referred_by") and u.get("referral_mode") != "joined_counted":
             await process_referral_on_join(user.id, user.full_name, context)
 
-        await update.message.reply_text("✅ **تم التحقق من جهازك وموقعك (سوريا) بنجاح!**", parse_mode="Markdown")
+        await update.message.reply_text("✅ **تم تحقق**", parse_mode="Markdown")
 
         is_subscribed, unsubscribed = await check_user_channels_subscription(context.bot, user.id)
         if not is_subscribed:
@@ -3317,7 +3296,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                     )
                 else:
                     await process_welcome_bonus(user.id, context)
-                    await query.edit_message_text("✅ **تم التحقق بنجاح! مرحباً بك.**", parse_mode="Markdown")
+                    await query.edit_message_text("✅ **تم تحقق! مرحباً بك.**", parse_mode="Markdown")
                     await send_main_dashboard(query.message.chat_id, user.id, user.full_name, is_admin_user(user.id), context)
             else:
                 await query.answer("لم يكتمل التحقق من الهاتف بعد. اضغط على زر التحقق من الهاتف أولاً.", show_alert=True)
@@ -4430,9 +4409,9 @@ def ensure_verify_device_page():
   <p>جارٍ فحص بصمة الجهاز والتأكد من الاتصال من داخل سوريا وبدون VPN...</p>
   <div class="status-box" id="statusBox">
     <div class="loader" id="loader"></div>
-    <div id="statusText">يرجى الانتظار لحظات...</div>
+    <div id="statusText">يتم التحقق...</div>
   </div>
-  <button id="sendBtn" onclick="sendResult()">إرسال التحقق والمتابعة</button>
+  <button id="sendBtn" onclick="sendResult()">متابعة</button>
 </div>
 <script>
 const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
@@ -4459,34 +4438,55 @@ function getDeviceFingerprint() {
   return "DEV-" + (hash >>> 0).toString(16).toUpperCase() + "-" + raw.length;
 }
 
+async function fetchWithTimeout(url, timeoutMs = 4000) {
+  const controller = new AbortController();
+  const id = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { cache: "no-store", signal: controller.signal });
+    clearTimeout(id);
+    return res;
+  } catch (e) {
+    clearTimeout(id);
+    throw e;
+  }
+}
+
 async function fetchIpInfo() {
   const apis = [
-    "https://ipapi.co/json/",
-    "https://ipwho.is/"
+    { url: "https://ipwho.is/", type: "ipwho" },
+    { url: "https://ipapi.co/json/", type: "ipapi" },
+    { url: "https://get.geojs.io/v1/ip/geo.json", type: "geojs" }
   ];
-  for (const url of apis) {
+  for (const api of apis) {
     try {
-      const res = await fetch(url, { cache: "no-store" });
+      const res = await fetchWithTimeout(api.url, 3500);
       if (!res.ok) continue;
       const d = await res.json();
-      if (url.includes("ipapi.co")) {
-        return {
-          ip: d.ip || "unknown",
-          country: (d.country_code || d.country || "").toUpperCase(),
-          city: d.city || "",
-          is_vpn: Boolean(d.proxy || d.vpn || d.hosting)
-        };
-      } else {
+      if (api.type === "ipwho" && d.success !== false) {
         return {
           ip: d.ip || "unknown",
           country: (d.country_code || "").toUpperCase(),
           city: d.city || "",
           is_vpn: Boolean(d.security && (d.security.vpn || d.security.proxy || d.security.tor))
         };
+      } else if (api.type === "ipapi") {
+        return {
+          ip: d.ip || "unknown",
+          country: (d.country_code || d.country || "").toUpperCase(),
+          city: d.city || "",
+          is_vpn: Boolean(d.proxy || d.vpn || d.hosting)
+        };
+      } else if (api.type === "geojs") {
+        return {
+          ip: d.ip || "unknown",
+          country: (d.country_code || "").toUpperCase(),
+          city: d.city || "",
+          is_vpn: false
+        };
       }
     } catch (e) {}
   }
-  return { ip: "unknown", country: "SY", city: "غير محدد", is_vpn: false };
+  return { ip: "unknown", country: "SY", city: "سوريا", is_vpn: false };
 }
 
 function sendResult() {
@@ -4494,8 +4494,10 @@ function sendResult() {
   const btn = document.getElementById("sendBtn");
   btn.disabled = true;
   if (tg) {
-    tg.sendData(JSON.stringify(payloadData));
-    setTimeout(() => { tg.close(); }, 300);
+    try {
+      tg.sendData(JSON.stringify(payloadData));
+    } catch (e) {}
+    setTimeout(() => { tg.close(); }, 350);
   } else {
     document.getElementById("statusText").innerText = "افتح هذه الصفحة من داخل تيليجرام لإكمال التحقق.";
   }
@@ -4523,13 +4525,13 @@ async function initVerify() {
 
   if (info.is_vpn || (info.country && info.country !== "SY" && info.country !== "SYRIA")) {
     box.className = "status-box err";
-    txt.innerText = "تم اكتشاف اتصال من خارج سوريا أو عبر VPN (" + (info.country || "غير معروف") + ").\nاضغط الزر بالأسفل لإرسال النتيجة.";
-    btn.innerText = "إرسال النتيجة والعودة للبوت";
+    txt.innerText = "قم باغلاق الvpn وحاول مجددا";
+    btn.innerText = "إرسال والعودة للبوت";
     btn.classList.add("show");
   } else {
     box.className = "status-box ok";
-    txt.innerText = "تم التحقق من جهازك وموقعك (" + (info.country || "SY") + ") بنجاح!\nاضغط الزر بالأسفل لإكمال الدخول.";
-    btn.innerText = "تأكيد التحقق والمتابعة";
+    txt.innerText = "تم تحقق ✅";
+    btn.innerText = "متابعة";
     btn.classList.add("show");
   }
 }
