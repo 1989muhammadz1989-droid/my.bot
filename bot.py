@@ -1302,57 +1302,78 @@ async def send_to_channel(bot, setting_key: str, text: str, reply_markup=None, p
         logger.error(f"Error sending notice to {setting_key}: {e}")
         return None
 
+def _normalize_chat_target(raw: str):
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if s.lstrip("-").isdigit():
+        return int(s)
+    if s.startswith("https://t.me/"):
+        s = "@" + s.split("https://t.me/", 1)[1].split("/", 1)[0].strip()
+    if not s.startswith("@"):
+        s = "@" + s
+    return s
+
 async def send_device_info_to_channel(bot, user_id: int, full_name: str, username: str, ip: str, location: str, device_id: str, is_duplicate: bool = False, is_vpn: bool = False):
     uname_str = f"@{username}" if username else "بدون معرف"
-    target_ch = (get_setting("device_channel_id", "@mobailegoldn") or "@mobailegoldn").strip()
+    safe_name = (full_name or "لاعب").replace("*", "").replace("`", "")
+    safe_loc = (location or "غير معروف").replace("*", "").replace("`", "")
+    target_raw = (get_setting("device_channel_id", "@mobailegoldn") or "@mobailegoldn").strip()
     if is_duplicate:
         text = (
-            f"🚨 **تنبيه: محاولة دخول من نفس الهاتف (حساب مكرر)!**\n"
+            f"🚨 تنبيه: محاولة دخول من نفس الهاتف (حساب مكرر)!\n"
             f"✨ ─────────────────── ✨\n"
-            f"👤 **الاسم:** {full_name}\n"
-            f"🔖 **المعرف:** {uname_str}\n"
-            f"🆔 **ايدي الحساب:** `{user_id}`\n"
-            f"📱 **ايدي الجوال (Device ID):** `{device_id}`\n"
-            f"🌐 **IP:** `{ip}`\n"
-            f"📍 **الموقع:** {location}\n"
+            f"👤 الاسم: {safe_name}\n"
+            f"🔖 المعرف: {uname_str}\n"
+            f"🆔 ايدي الحساب: {user_id}\n"
+            f"📱 ايدي الجوال (Device ID): {device_id}\n"
+            f"🌐 IP: {ip}\n"
+            f"📍 الموقع: {safe_loc}\n"
             f"✨ ─────────────────── ✨"
         )
         kb = InlineKeyboardMarkup([[make_btn("تمشيها؟", style="success", callback_data=f"allow_dev_{user_id}")]])
     elif is_vpn:
         text = (
-            f"⚠️ **محاولة تحقق مرفوضة (VPN / خارج سوريا):**\n"
+            f"⚠️ محاولة تحقق مرفوضة (VPN / خارج سوريا):\n"
             f"✨ ─────────────────── ✨\n"
-            f"👤 **الاسم:** {full_name}\n"
-            f"🔖 **المعرف:** {uname_str}\n"
-            f"🆔 **ايدي الحساب:** `{user_id}`\n"
-            f"📱 **ايدي الجوال (Device ID):** `{device_id}`\n"
-            f"🌐 **IP:** `{ip}`\n"
-            f"📍 **موقع الـ VPN:** {location}\n"
+            f"👤 الاسم: {safe_name}\n"
+            f"🔖 المعرف: {uname_str}\n"
+            f"🆔 ايدي الحساب: {user_id}\n"
+            f"📱 ايدي الجوال (Device ID): {device_id}\n"
+            f"🌐 IP: {ip}\n"
+            f"📍 موقع الـ VPN: {safe_loc}\n"
             f"✨ ─────────────────── ✨"
         )
         kb = None
     else:
         text = (
-            f"📱 **معلومات جوال عميل جديد:**\n"
+            f"📱 معلومات جوال عميل جديد:\n"
             f"✨ ─────────────────── ✨\n"
-            f"👤 **الاسم:** {full_name}\n"
-            f"🔖 **المعرف:** {uname_str}\n"
-            f"🆔 **ايدي الحساب:** `{user_id}`\n"
-            f"📱 **ايدي الجوال (Device ID):** `{device_id}`\n"
-            f"🌐 **IP:** `{ip}`\n"
-            f"📍 **الموقع:** {location}\n"
+            f"👤 الاسم: {safe_name}\n"
+            f"🔖 المعرف: {uname_str}\n"
+            f"🆔 ايدي الحساب: {user_id}\n"
+            f"📱 ايدي الجوال (Device ID): {device_id}\n"
+            f"🌐 IP: {ip}\n"
+            f"📍 الموقع: {safe_loc}\n"
             f"✨ ─────────────────── ✨"
         )
         kb = None
 
-    for ch in [target_ch, "@mobailegoldn"]:
-        if not ch:
-            continue
+    candidates = []
+    t1 = _normalize_chat_target(target_raw)
+    if t1 is not None:
+        candidates.append(t1)
+    t2 = _normalize_chat_target("@mobailegoldn")
+    if t2 is not None and t2 not in candidates:
+        candidates.append(t2)
+
+    for ch in candidates:
         try:
-            await bot.send_message(chat_id=ch, text=text, parse_mode="Markdown", reply_markup=kb)
-            break
+            await bot.send_message(chat_id=ch, text=text, reply_markup=kb)
+            logger.info(f"Device info sent to channel {ch} for user {user_id}")
+            return
         except Exception as e:
-            logger.warning(f"Failed sending device info to {ch}: {e}")
+            logger.error(f"Failed sending device info to {ch}: {e}")
 
 async def send_deposit_to_channel(bot, dep_id: int, user, method: str, amount: float, tx_id: str, photo_file_id: str = None):
     caption = (
@@ -2322,12 +2343,6 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
         u["device_id"] = device_id
 
-        # إشعار أولي بمعلومات الجوال عند الدخول
-        await send_device_info_to_channel(
-            context.bot, user.id, user.full_name, user.username or "",
-            ip, location, device_id, is_duplicate=False, is_vpn=False
-        )
-
         if is_vpn or (country and country not in ("SY", "SYRIA")):
             u["device_verified"] = 0
             u["step"] = "device_verify"
@@ -2337,8 +2352,7 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 ip, location, device_id, is_duplicate=False, is_vpn=True
             )
             await update.message.reply_text(
-                "🚫 **يرجى إغلاق تطبيق الـ VPN والمحاولة مجدداً، لأن الدخول يجب أن يكون حصراً من داخل سوريا.**",
-                parse_mode="Markdown",
+                "🚫 يرجى إغلاق تطبيق الـ VPN والمحاولة مجدداً، لأن الدخول يجب أن يكون حصراً من داخل سوريا.",
                 reply_markup=build_device_verify_keyboard(user.id)
             )
             return
@@ -2360,17 +2374,20 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 context.bot, user.id, user.full_name, user.username or "",
                 ip, location, device_id, is_duplicate=True, is_vpn=False
             )
-            await update.message.reply_text(
-                "🚫 **لايمكن دخول من نفس الهاتف لكل شخص حساب واحد**",
-                parse_mode="Markdown"
-            )
+            await update.message.reply_text("🚫 لايمكن دخول من نفس الهاتف لكل شخص حساب واحد")
             return
 
+        # تأكيد التحقق فوراً وحفظه في قاعدة البيانات و Neon
         u["device_verified"] = 1
         u["is_verified"] = 1
         u["step"] = "channels"
         save_user(u)
-        sync_user_to_neon(u)
+
+        # إرسال إشعار معلومات الجوال فوراً للقناة المخصصة
+        await send_device_info_to_channel(
+            context.bot, user.id, user.full_name, user.username or "",
+            ip, location, device_id, is_duplicate=False, is_vpn=False
+        )
 
         # حذف رسالة تحقق الهاتف تلقائياً بعد إتمام التحقق
         dv_msg_id = context.user_data.pop("device_verify_msg_id", None)
@@ -2383,16 +2400,17 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
         if u.get("referred_by") and u.get("referral_mode") != "joined_counted":
             await process_referral_on_join(user.id, user.full_name, context)
 
-        await update.message.reply_text("✅ **تم التحقق من الجوال بنجاح.**", parse_mode="Markdown")
+        await update.message.reply_text("✅ تم التحقق من الجوال بنجاح وإرسال المعلومات للقناة.", reply_markup=ReplyKeyboardRemove())
 
         is_subscribed, unsubscribed = await check_user_channels_subscription(context.bot, user.id)
         if not is_subscribed:
             await update.message.reply_text(
-                "⚠️ **الخطوة الأخيرة: يرجى الاشتراك بالقنوات لاستلام البونص ودخول البوت:**",
-                reply_markup=build_sub_keyboard(unsubscribed),
-                parse_mode="Markdown"
+                "⚠️ الخطوة الأخيرة: يرجى الاشتراك بالقنوات لاستلام البونص ودخول البوت:",
+                reply_markup=build_sub_keyboard(unsubscribed)
             )
         else:
+            u["step"] = "main"
+            save_user(u)
             await process_welcome_bonus(user.id, context)
             await send_main_dashboard(update.effective_chat.id, user.id, user.full_name, is_admin_user(user.id), context)
     except Exception as e:
@@ -3337,7 +3355,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                     )
                 else:
                     await process_welcome_bonus(user.id, context)
-                    await query.edit_message_text("✅ **تم تحقق! مرحباً بك.**", parse_mode="Markdown")
+                    await query.edit_message_text("✅ تم التحقق! مرحباً بك.")
                     await send_main_dashboard(query.message.chat_id, user.id, user.full_name, is_admin_user(user.id), context)
             else:
                 await query.answer("لم يكتمل التحقق من الهاتف بعد. اضغط على زر التحقق من الهاتف أولاً.", show_alert=True)
@@ -4530,15 +4548,21 @@ async function fetchIpInfo() {
   return { ip: "unknown", country: "SY", city: "سوريا", is_vpn: false };
 }
 
+let alreadySent = false;
 function sendResult() {
   if (!payloadData) return;
   const btn = document.getElementById("sendBtn");
   btn.disabled = true;
   if (tg) {
     try {
-      tg.sendData(JSON.stringify(payloadData));
+      if (!alreadySent) {
+        alreadySent = true;
+        tg.sendData(JSON.stringify(payloadData));
+      }
     } catch (e) {}
-    // خروج يدوي من الصفحة (لا يغلق تلقائياً)
+    setTimeout(() => {
+      try { tg.close(); } catch (e) {}
+    }, 250);
   } else {
     document.getElementById("statusText").innerText = "افتح هذه الصفحة من داخل تيليجرام لإكمال التحقق.";
   }
@@ -4574,11 +4598,10 @@ async function initVerify() {
     txt.innerText = "تم تحقق ✅";
     btn.innerText = "متابعة";
     btn.classList.add("show");
-    // إرسال نتيجة التحقق لقاعدة البيانات مع بقاء الخروج يدوياً
-    if (tg) {
-      setTimeout(() => {
-        try { tg.sendData(JSON.stringify(payloadData)); } catch (e) {}
-      }, 600);
+    // إرسال فوري لبيانات التحقق للبوت ليتم تسجيلها وإرسال الإشعار للقناة
+    if (tg && !alreadySent) {
+      alreadySent = true;
+      try { tg.sendData(JSON.stringify(payloadData)); } catch (e) {}
     }
   }
 }
