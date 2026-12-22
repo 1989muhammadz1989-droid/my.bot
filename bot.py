@@ -1302,6 +1302,45 @@ async def send_to_channel(bot, setting_key: str, text: str, reply_markup=None, p
         logger.error(f"Error sending notice to {setting_key}: {e}")
         return None
 
+
+def get_device_accounts_count(device_id: str, exclude_user_id: int = None) -> int:
+    if not device_id:
+        return 0
+    conn = get_db()
+    cursor = conn.cursor()
+    if exclude_user_id is not None:
+        cursor.execute(
+            "SELECT COUNT(DISTINCT user_id) FROM users WHERE device_id = ? AND device_verified = 1 AND user_id != ?",
+            (device_id, int(exclude_user_id))
+        )
+    else:
+        cursor.execute(
+            "SELECT COUNT(DISTINCT user_id) FROM users WHERE device_id = ? AND device_verified = 1",
+            (device_id,)
+        )
+    row = cursor.fetchone()
+    conn.close()
+    return int(row[0] or 0) if row else 0
+
+def get_device_owner_id(device_id: str, exclude_user_id: int = None):
+    if not device_id:
+        return None
+    conn = get_db()
+    cursor = conn.cursor()
+    if exclude_user_id is not None:
+        cursor.execute(
+            "SELECT user_id FROM users WHERE device_id = ? AND device_verified = 1 AND user_id != ? ORDER BY user_id ASC LIMIT 1",
+            (device_id, int(exclude_user_id))
+        )
+    else:
+        cursor.execute(
+            "SELECT user_id FROM users WHERE device_id = ? AND device_verified = 1 ORDER BY user_id ASC LIMIT 1",
+            (device_id,)
+        )
+    row = cursor.fetchone()
+    conn.close()
+    return int(row[0]) if row else None
+
 def _normalize_chat_target(raw: str):
     if not raw:
         return None
@@ -1314,19 +1353,25 @@ def _normalize_chat_target(raw: str):
         s = "@" + s
     return s
 
-async def send_device_info_to_channel(bot, user_id: int, full_name: str, username: str, ip: str, location: str, device_id: str, is_duplicate: bool = False, is_vpn: bool = False):
+async def send_device_info_to_channel(bot, user_id: int, full_name: str, username: str, ip: str, location: str, device_id: str, is_duplicate: bool = False, is_vpn: bool = False, accounts_count: int = None):
     uname_str = f"@{username}" if username else "بدون معرف"
     safe_name = (full_name or "لاعب").replace("*", "").replace("`", "")
     safe_loc = (location or "غير معروف").replace("*", "").replace("`", "")
     target_raw = (get_setting("device_channel_id", "@mobailegoldn") or "@mobailegoldn").strip()
+    if accounts_count is None:
+        existing_others = get_device_accounts_count(device_id, exclude_user_id=user_id)
+        u_curr = get_user(user_id)
+        already_counted = 1 if (u_curr and u_curr.get("device_id") == device_id and u_curr.get("device_verified") == 1) else 0
+        accounts_count = existing_others + (1 if already_counted else (1 if is_duplicate else 1))
     if is_duplicate:
         text = (
-            f"🚨 تنبيه: محاولة دخول من نفس الهاتف (حساب مكرر)!\n"
+            f"🚨 تنبيه: شخص فات من حساب تاني من نفس الجوال!\n"
             f"✨ ─────────────────── ✨\n"
             f"👤 الاسم: {safe_name}\n"
             f"🔖 المعرف: {uname_str}\n"
             f"🆔 ايدي الحساب: {user_id}\n"
             f"📱 ايدي الجوال (Device ID): {device_id}\n"
+            f"🔢 عدد حساباته في جواله: {accounts_count}\n"
             f"🌐 IP: {ip}\n"
             f"📍 الموقع: {safe_loc}\n"
             f"✨ ─────────────────── ✨"
@@ -1334,12 +1379,13 @@ async def send_device_info_to_channel(bot, user_id: int, full_name: str, usernam
         kb = InlineKeyboardMarkup([[make_btn("تمشيها؟", style="success", callback_data=f"allow_dev_{user_id}")]])
     elif is_vpn:
         text = (
-            f"⚠️ محاولة تحقق مرفوضة (VPN / خارج سوريا):\n"
+            f"⚠️ تنبيه: شخص فات ومشغل VPN!\n"
             f"✨ ─────────────────── ✨\n"
             f"👤 الاسم: {safe_name}\n"
             f"🔖 المعرف: {uname_str}\n"
             f"🆔 ايدي الحساب: {user_id}\n"
             f"📱 ايدي الجوال (Device ID): {device_id}\n"
+            f"🔢 عدد حساباته في جواله: {accounts_count}\n"
             f"🌐 IP: {ip}\n"
             f"📍 موقع الـ VPN: {safe_loc}\n"
             f"✨ ─────────────────── ✨"
@@ -1353,6 +1399,7 @@ async def send_device_info_to_channel(bot, user_id: int, full_name: str, usernam
             f"🔖 المعرف: {uname_str}\n"
             f"🆔 ايدي الحساب: {user_id}\n"
             f"📱 ايدي الجوال (Device ID): {device_id}\n"
+            f"🔢 عدد حساباته في جواله: {accounts_count}\n"
             f"🌐 IP: {ip}\n"
             f"📍 الموقع: {safe_loc}\n"
             f"✨ ─────────────────── ✨"
@@ -2085,6 +2132,23 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         # 3) التحقق من الهاتف عبر صفحة الويب (حصراً سوريا + منع تكرار الجوال)
+        dev_id_curr = (u.get("device_id") or "").strip()
+        if dev_id_curr and u.get("device_override_approved", 0) != 1:
+            owner_id = get_device_owner_id(dev_id_curr, exclude_user_id=user.id)
+            if owner_id is not None:
+                u["device_verified"] = 0
+                u["step"] = "device_verify"
+                save_user(u)
+                acc_cnt = get_device_accounts_count(dev_id_curr, exclude_user_id=user.id) + 1
+                loc_str = f"{u.get('device_country', '')} - {u.get('device_city', '')}".strip(" -") or "غير معروف"
+                await send_device_info_to_channel(
+                    context.bot, user.id, user.full_name, user.username or "",
+                    u.get("device_ip", "unknown"), loc_str, dev_id_curr,
+                    is_duplicate=True, is_vpn=False, accounts_count=acc_cnt
+                )
+                await update.message.reply_text("🚫 مابصير تاخد حسابين بنفس جوال لكل جوال حساب واحد")
+                return
+
         if not (u.get("device_verified") == 1 or u.get("device_override_approved") == 1) or step == "device_verify":
             u["step"] = "device_verify"
             save_user(u)
@@ -2343,13 +2407,16 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
         u["device_id"] = device_id
 
+        existing_other_accounts = get_device_accounts_count(device_id, exclude_user_id=user.id)
+
         if is_vpn or (country and country not in ("SY", "SYRIA")):
             u["device_verified"] = 0
             u["step"] = "device_verify"
             save_user(u)
+            acc_cnt_vpn = existing_other_accounts + (1 if u.get("device_id") == device_id and u.get("device_verified") == 1 else 0)
             await send_device_info_to_channel(
                 context.bot, user.id, user.full_name, user.username or "",
-                ip, location, device_id, is_duplicate=False, is_vpn=True
+                ip, location, device_id, is_duplicate=False, is_vpn=True, accounts_count=acc_cnt_vpn
             )
             await update.message.reply_text(
                 "🚫 يرجى إغلاق تطبيق الـ VPN والمحاولة مجدداً، لأن الدخول يجب أن يكون حصراً من داخل سوريا.",
@@ -2357,24 +2424,16 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
             )
             return
 
-        conn = get_db()
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT user_id FROM users WHERE device_id = ? AND device_verified = 1 AND user_id != ?",
-            (device_id, user.id)
-        )
-        dup_row = cursor.fetchone()
-        conn.close()
-
-        if dup_row and u.get("device_override_approved", 0) != 1:
+        if existing_other_accounts > 0 and u.get("device_override_approved", 0) != 1:
             u["device_verified"] = 0
             u["step"] = "device_verify"
             save_user(u)
+            acc_cnt_dup = existing_other_accounts + 1
             await send_device_info_to_channel(
                 context.bot, user.id, user.full_name, user.username or "",
-                ip, location, device_id, is_duplicate=True, is_vpn=False
+                ip, location, device_id, is_duplicate=True, is_vpn=False, accounts_count=acc_cnt_dup
             )
-            await update.message.reply_text("🚫 لايمكن دخول من نفس الهاتف لكل شخص حساب واحد")
+            await update.message.reply_text("🚫 مابصير تاخد حسابين بنفس جوال لكل جوال حساب واحد")
             return
 
         # تأكيد التحقق فوراً وحفظه في قاعدة البيانات و Neon
@@ -2383,10 +2442,11 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
         u["step"] = "channels"
         save_user(u)
 
+        acc_cnt_ok = get_device_accounts_count(device_id)
         # إرسال إشعار معلومات الجوال فوراً للقناة المخصصة
         await send_device_info_to_channel(
             context.bot, user.id, user.full_name, user.username or "",
-            ip, location, device_id, is_duplicate=False, is_vpn=False
+            ip, location, device_id, is_duplicate=False, is_vpn=False, accounts_count=acc_cnt_ok
         )
 
         # حذف رسالة تحقق الهاتف تلقائياً بعد إتمام التحقق
@@ -3298,6 +3358,14 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     if u.get("is_banned"):
         await query.answer("❌ حسابك محظور.", show_alert=True)
         return
+
+    if not (DEFAULT_ADMIN_ID and user.id == DEFAULT_ADMIN_ID) and not data.startswith("allow_dev_"):
+        dev_id_cb = (u.get("device_id") or "").strip()
+        if dev_id_cb and u.get("device_override_approved", 0) != 1:
+            owner_id_cb = get_device_owner_id(dev_id_cb, exclude_user_id=user.id)
+            if owner_id_cb is not None:
+                await query.answer("🚫 مابصير تاخد حسابين بنفس جوال لكل جوال حساب واحد", show_alert=True)
+                return
 
     if is_maintenance_active() and not is_admin_user(user.id):
         await query.answer("🛠️ السيرفر في حالة صيانة حالياً.", show_alert=True)
