@@ -48,13 +48,27 @@ extracted_urls = re.findall(r'https?://[^\s\)\]]+', RAW_SERVER_URL)
 SERVER_URL = extracted_urls[0].rstrip('/') if extracted_urls else "https://my-bot-j658.onrender.com"
 
 # دعم قاعدة بيانات خارجية من Neon.tech (PostgreSQL) اختيارياً عند ضبط DATABASE_URL
-DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-USE_NEON = bool(DATABASE_URL and (DATABASE_URL.startswith("postgres://") or DATABASE_URL.startswith("postgresql://")))
+RAW_DATABASE_URL = os.getenv("DATABASE_URL", "").strip().strip('"').strip("'")
+if RAW_DATABASE_URL.startswith("DATABASE_URL="):
+    RAW_DATABASE_URL = RAW_DATABASE_URL.split("=", 1)[1].strip().strip('"').strip("'")
+if RAW_DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = "postgresql://" + RAW_DATABASE_URL[len("postgres://"):]
+else:
+    DATABASE_URL = RAW_DATABASE_URL
+
+NEON_ERROR_REASON = ""
+USE_NEON = bool(DATABASE_URL and DATABASE_URL.startswith("postgresql://"))
+if not DATABASE_URL:
+    NEON_ERROR_REASON = "متغير البيئة DATABASE_URL غير مضبوط في السيرفر."
+elif not USE_NEON:
+    NEON_ERROR_REASON = "رابط DATABASE_URL لا يبدأ بـ postgres:// أو postgresql://"
+
 if USE_NEON:
     try:
         import psycopg2
         import psycopg2.extras
     except ImportError:
+        NEON_ERROR_REASON = "مكتبة psycopg2 غير مثبتة! ثبّت psycopg2-binary في requirements.txt."
         logger.warning("psycopg2 غير مثبت! سيتم استخدام SQLite المحلي database.db. ثبّت psycopg2-binary لتفعيل Neon.")
         USE_NEON = False
 
@@ -182,11 +196,18 @@ def get_db():
     return conn
 
 def get_neon_conn():
+    global NEON_ERROR_REASON
     if not USE_NEON:
         return None
     try:
-        return psycopg2.connect(DATABASE_URL, sslmode="require")
+        conn_kwargs = {"connect_timeout": 10}
+        if "sslmode=" not in DATABASE_URL:
+            conn_kwargs["sslmode"] = "require"
+        conn = psycopg2.connect(DATABASE_URL, **conn_kwargs)
+        NEON_ERROR_REASON = ""
+        return conn
     except Exception as e:
+        NEON_ERROR_REASON = f"فشل الاتصال: {e}"
         logger.warning(f"Neon PostgreSQL connection failed: {e}")
         return None
 
@@ -2649,7 +2670,15 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             return
 
         if data == "adm_neon_status" and is_admin_user(user.id):
-            msg = "Neon.tech متصل ويعمل على مزامنة أرصدة وعدد اللاعبين!" if USE_NEON else "Neon.tech غير مفعل. أضف متغير البيئة DATABASE_URL في Render لتفعيله."
+            if USE_NEON:
+                test_conn = get_neon_conn()
+                if test_conn:
+                    test_conn.close()
+                    msg = "Neon.tech متصل ويعمل على مزامنة أرصدة وعدد اللاعبين!"
+                else:
+                    msg = f"Neon.tech مفعل لكن الاتصال فشل: {NEON_ERROR_REASON[:150]}"
+            else:
+                msg = f"Neon.tech غير مفعل (SQLite محلي). السبب: {NEON_ERROR_REASON[:150]}"
             await query.answer(msg, show_alert=True)
             return
 
