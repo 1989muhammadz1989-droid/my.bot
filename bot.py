@@ -42,7 +42,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "8867057441:AAH1CFeEJl8LJft-C9oC9DNfU_gtyD-H7EU")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9255994713:AAE7MNzque0Jf59MMe00RmQmBVuzUEsCkBU")
 DEFAULT_ADMIN_ID = int(os.getenv("ADMIN_ID", "7255100997"))
 
 RAW_SERVER_URL = os.getenv("SERVER_URL", "https://my-bot-j658.onrender.com")
