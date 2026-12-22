@@ -110,9 +110,12 @@ def is_rate_limited(user_id: int) -> bool:
     USER_LAST_CLICK[user_id] = now
     return False
 
+SUPPORT_ACTIVE_REPLIERS = {}  # {admin_id: {"ticket_id": int, "user_id": int, "group_msg_id": int}}
+
 async def daily_memory_cleanup_task():
     """
     تفريغ الذاكرة المؤقتة والبيانات غير اللازمة يومياً (كل 24 ساعة) لمنع امتلاء ذاكرة Render.
+    يشمل تفريغ نتائج العجلة ورسائل الدعم الفني يومياً.
     """
     while True:
         try:
@@ -123,6 +126,7 @@ async def daily_memory_cleanup_task():
                 USER_LAST_CLICK.pop(k, None)
             SETTINGS_CACHE.clear()
             BUTTONS_CACHE.clear()
+            SUPPORT_ACTIVE_REPLIERS.clear()
             CHANNELS_CACHE["data"] = None
             CHANNELS_CACHE["ts"] = 0
             ADMINS_CACHE["data"] = None
@@ -131,13 +135,15 @@ async def daily_memory_cleanup_task():
                 conn = get_db()
                 cursor = conn.cursor()
                 cursor.execute("DELETE FROM logs WHERE created_at < datetime('now', '-30 days')")
+                cursor.execute("DELETE FROM logs WHERE (action LIKE '%عجلة%' OR action LIKE '%لفة%' OR action LIKE '%wheel%') AND created_at < datetime('now', '-1 day')")
+                cursor.execute("DELETE FROM support_tickets WHERE created_at < datetime('now', '-1 day')")
                 conn.commit()
                 cursor.execute("PRAGMA wal_checkpoint(TRUNCATE);")
                 conn.close()
             except Exception as db_e:
                 logger.warning(f"Daily DB cleanup warning: {db_e}")
             collected = gc.collect()
-            logger.info(f"[Memory Cleanup] Daily cleanup completed. GC collected {collected} objects.")
+            logger.info(f"[Memory Cleanup] Daily cleanup completed. Cleared wheel results & support messages. GC collected {collected} objects.")
         except Exception as e:
             logger.error(f"Error in daily_memory_cleanup_task: {e}")
 
@@ -791,6 +797,7 @@ def init_db():
         ('ref_channel_id', ''),
         ('bonus_channel_id', ''),
         ('device_channel_id', '@mobailegoldn'),
+        ('wheel_channel_id', ''),
         ('support_group_id', ''),
         ('wheel_prob_luck', '25'),
         ('wheel_prob_5', '20'),
@@ -1087,8 +1094,27 @@ def add_log(user_id: int, action: str, amount: float = 0.0):
 # ----------------------------------------------------
 # 6.1 دوال إشعارات فوز العجلة وحساب أرباح الإحالات النشطة
 # ----------------------------------------------------
+async def notify_wheel_result_to_channel(bot, user_id: int, result_text: str):
+    """إرسال نتيجة تدوير العجلة فوراً إلى قناة إشعارات العجلة."""
+    try:
+        u = get_user(user_id)
+        full_name = (u.get("full_name") or "لاعب") if u else "لاعب"
+        spins_left = int(u.get("free_spins", 0)) if u else 0
+        ch_msg = (
+            f"🎡 **إشعار نتيجة عجلة الحظ:**\n"
+            f"✨ ─────────────────── ✨\n"
+            f"👤 **اسم المستخدم:** {full_name}\n"
+            f"🆔 **ايدي الحساب:** `{user_id}`\n"
+            f"🎁 **نتيجة العجلة:** {result_text}\n"
+            f"🔄 **اللفات المتبقية:** `{spins_left}` لفة\n"
+            f"✨ ─────────────────── ✨"
+        )
+        await send_to_channel(bot, "wheel_channel_id", ch_msg)
+    except Exception as e:
+        logger.warning(f"Failed to send wheel result to channel for {user_id}: {e}")
+
 async def notify_wheel_win(bot, user_id: int, win_amount: float):
-    """إرسال إشعار للعميل داخل البوت عند لف العجلة والربح مع المبلغ ورصيده الحالي."""
+    """إرسال إشعار للعميل داخل البوت عند لف العجلة والربح مع المبلغ ورصيده الحالي، وإرساله لقناة إشعارات العجلة."""
     try:
         u = get_user(user_id)
         curr_bal = float(u.get("balance", 0.0)) if u else 0.0
@@ -1103,6 +1129,7 @@ async def notify_wheel_win(bot, user_id: int, win_amount: float):
             ),
             parse_mode="Markdown"
         )
+        await notify_wheel_result_to_channel(bot, user_id, f"`{win_amount:,.2f}` NPS")
     except Exception as e:
         logger.warning(f"Failed to send wheel win notification to {user_id}: {e}")
 
@@ -1989,6 +2016,7 @@ def admin_sec_channels_keyboard():
     w_ch = get_setting("withdraw_channel_id", "") or "غير محددة"
     bonus_ch = get_setting("bonus_channel_id", "") or "غير محددة"
     device_ch = get_setting("device_channel_id", "@mobailegoldn") or "@mobailegoldn"
+    wheel_ch = get_setting("wheel_channel_id", "") or "غير محددة"
     supp_grp = get_setting("support_group_id", "") or "غير محددة"
     return InlineKeyboardMarkup([
         [make_btn("قنوات الاشتراك الإجباري", style="primary", callback_data="adm_channels_menu")],
@@ -1998,6 +2026,7 @@ def admin_sec_channels_keyboard():
         [make_btn(f"قناة طلبات السحب: {w_ch}", style="danger", callback_data="adm_set_ch_withdraw")],
         [make_btn(f"قناة البونص الترحيبي: {bonus_ch}", style="primary", callback_data="adm_set_ch_bonus")],
         [make_btn(f"قناة معلومات الجوال: {device_ch}", style="danger", callback_data="adm_set_ch_device")],
+        [make_btn(f"اشعارات العجلة: {wheel_ch}", style="primary", callback_data="adm_set_ch_wheel")],
         [make_btn(f"كروب الدعم (نظام التذاكر): {supp_grp}", style="success", callback_data="adm_set_ch_support")],
         [make_btn("لوحة الإدارة العليا", style="danger", callback_data="open_admin_panel")]
     ])
@@ -2209,17 +2238,34 @@ async def create_support_ticket(context: ContextTypes.DEFAULT_TYPE, user, text: 
     cursor = conn.cursor()
     cursor.execute("INSERT INTO support_tickets (user_id, group_msg_id, status) VALUES (?, 0, 'open')", (user.id,))
     ticket_id = cursor.lastrowid
+    cursor.execute("SELECT COUNT(*) FROM deposits WHERE user_id = ? AND status = 'approved'", (user.id,))
+    dep_count = int(cursor.fetchone()[0] or 0)
     conn.commit()
     conn.close()
+
+    u = get_user(user.id) or {}
+    uname_str = f"@{user.username}" if getattr(user, "username", None) else "لا يوجد"
+    bal = float(u.get("balance", 0.0))
+    total_refs = int(u.get("referrals_count", 0))
+    active_refs = int(u.get("active_referrals_count", 0))
+    inactive_refs = max(0, total_refs - active_refs)
+    spins_left = int(u.get("free_spins", 0))
 
     ticket_text = (
         f"🎫 **تذكرة دعم فني جديدة (# {ticket_id})**\n"
         f"✨ ─────────────────── ✨\n"
-        f"👤 **العميل:** {user.full_name}\n"
-        f"🆔 **المعرف:** `{user.id}`\n"
+        f"👤 **الاسم:** {user.full_name}\n"
+        f"🔖 **المعرف:** {uname_str}\n"
+        f"🆔 **ايدي الحساب:** `{user.id}`\n"
+        f"💳 **عدد الشحنات:** `{dep_count}`\n"
+        f"💰 **الرصيد:** `{bal:,.2f}` NPS\n"
+        f"🟢 **الإحالات النشطة:** `{active_refs}`\n"
+        f"⚪ **الإحالات غير النشطة:** `{inactive_refs}`\n"
+        f"🎡 **اللفات المتبقية:** `{spins_left}` لفة\n"
+        f"✨ ─────────────────── ✨\n"
         f"📝 **الرسالة:** {text or 'صورة مرفقة'}\n"
         f"✨ ─────────────────── ✨\n"
-        f"💡 للرد على العميل: اضغط زر **رد** أو قم بالرد (Reply) على هذه الرسالة في الكروب."
+        f"💡 للرد على العميل: يجب الضغط على زر **رد** أولاً."
     )
     kb = InlineKeyboardMarkup([
         [
@@ -2246,6 +2292,27 @@ async def create_support_ticket(context: ContextTypes.DEFAULT_TYPE, user, text: 
 async def handle_photo_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         user = update.effective_user
+        chat = update.effective_chat
+        message = update.message
+        supp_group_id = get_setting("support_group_id", "").strip()
+        if supp_group_id and str(chat.id) == supp_group_id and user.id in SUPPORT_ACTIVE_REPLIERS:
+            active_info = SUPPORT_ACTIVE_REPLIERS[user.id]
+            tkt_id = active_info["ticket_id"]
+            target_uid = active_info["user_id"]
+            photo_file_id = message.photo[-1].file_id
+            caption = message.caption or ""
+            try:
+                await context.bot.send_photo(
+                    chat_id=int(target_uid),
+                    photo=photo_file_id,
+                    caption=f"💬 **رد من الإدارة:**\n\n{caption}" if caption else "💬 **رد من الإدارة:**",
+                    parse_mode="Markdown"
+                )
+                SUPPORT_ACTIVE_REPLIERS.pop(user.id, None)
+                await message.reply_text(f"✅ تم إرسال رد الإدارة (صورة) للعميل بنجاح (تذكرة #{tkt_id}).")
+            except Exception:
+                await message.reply_text("❌ تعذر إرسال الصورة للعميل.")
+            return
         if is_rate_limited(user.id):
             return
 
@@ -2545,24 +2612,32 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
         text = message.text.strip() if message.text else ""
 
         supp_group_id = get_setting("support_group_id", "").strip()
-        if supp_group_id and str(chat.id) == supp_group_id and message.reply_to_message and is_admin_user(user.id):
-            replied_msg_id = message.reply_to_message.message_id
-            conn = get_db()
-            cursor = conn.cursor()
-            cursor.execute("SELECT id, user_id, status FROM support_tickets WHERE group_msg_id = ?", (replied_msg_id,))
-            tkt = cursor.fetchone()
-            conn.close()
-            if tkt and tkt["status"] == "open":
-                try:
-                    await context.bot.send_message(
-                        chat_id=int(tkt["user_id"]),
-                        text=f"💬 **رد من الإدارة:**\n\n{text}",
-                        parse_mode="Markdown"
-                    )
-                    await message.reply_text(f"✅ تم إرسال رد الإدارة للعميل بنجاح (تذكرة #{tkt['id']}).")
-                except Exception:
-                    await message.reply_text("❌ تعذر إرسال الرد للعميل.")
-                return
+        if supp_group_id and str(chat.id) == supp_group_id:
+            active_info = SUPPORT_ACTIVE_REPLIERS.get(user.id)
+            if active_info:
+                tkt_id = active_info["ticket_id"]
+                target_uid = active_info["user_id"]
+                conn = get_db()
+                cursor = conn.cursor()
+                cursor.execute("SELECT status FROM support_tickets WHERE id = ?", (tkt_id,))
+                tkt_row = cursor.fetchone()
+                conn.close()
+                if tkt_row and tkt_row["status"] == "open":
+                    try:
+                        await context.bot.send_message(
+                            chat_id=int(target_uid),
+                            text=f"💬 **رد من الإدارة:**\n\n{text}",
+                            parse_mode="Markdown"
+                        )
+                        SUPPORT_ACTIVE_REPLIERS.pop(user.id, None)
+                        await message.reply_text(f"✅ تم إرسال رد الإدارة للعميل بنجاح (تذكرة #{tkt_id}).")
+                    except Exception:
+                        await message.reply_text("❌ تعذر إرسال الرد للعميل.")
+                    return
+                else:
+                    SUPPORT_ACTIVE_REPLIERS.pop(user.id, None)
+                    await message.reply_text("⚠️ هذه التذكرة مغلقة بالفعل.")
+                    return
 
         if is_rate_limited(user.id):
             return
@@ -3526,6 +3601,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             "adm_set_ch_withdraw": ("withdraw_channel_id", "قناة طلبات السحب"),
             "adm_set_ch_bonus": ("bonus_channel_id", "قناة إشعارات البونص الترحيبي"),
             "adm_set_ch_device": ("device_channel_id", "قناة معلومات الجوال"),
+            "adm_set_ch_wheel": ("wheel_channel_id", "قناة اشعارات العجلة"),
             "adm_set_ch_support": ("support_group_id", "كروب رسائل الدعم الفني (نظام التذاكر)"),
         }
         if data in ch_map and is_admin_user(user.id):
@@ -3540,35 +3616,75 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             )
             return
 
-        if data.startswith("tkt_reply_") and is_admin_user(user.id):
+        if data.startswith("tkt_reply_"):
             parts = data.split("_")
             tkt_id, target_uid = int(parts[2]), int(parts[3])
-            u["step"] = f"adm_input_rep_supp_{target_uid}"
-            save_user(u)
+            # السماح لأي مشرف في الكروب أو أدمن البوت بالرد بعد الضغط على زر الرد
+            is_grp_admin = False
+            try:
+                member = await context.bot.get_chat_member(chat_id=query.message.chat_id, user_id=user.id)
+                if member.status in ('administrator', 'creator'):
+                    is_grp_admin = True
+            except Exception:
+                pass
+            if not (is_admin_user(user.id) or is_grp_admin):
+                await query.answer("❌ هذا الزر مخصص للمشرفين والإدارة فقط.", show_alert=True)
+                return
+
+            conn = get_db()
+            cursor = conn.cursor()
+            cursor.execute("SELECT status FROM support_tickets WHERE id = ?", (tkt_id,))
+            tkt_row = cursor.fetchone()
+            conn.close()
+            if not tkt_row or tkt_row["status"] != "open":
+                await query.answer("⚠️ هذه التذكرة مغلقة بالفعل.", show_alert=True)
+                return
+
+            SUPPORT_ACTIVE_REPLIERS[user.id] = {
+                "ticket_id": tkt_id,
+                "user_id": target_uid,
+                "group_msg_id": query.message.message_id
+            }
+            admin_name = user.full_name or "مشرف"
             await context.bot.send_message(
-                chat_id=user.id,
-                text=f"✍️ **أدخل الرد النصي أو الصورة لتذكرة #{tkt_id} (سيصل للعميل بعنوان «رد من الإدارة»):**",
-                parse_mode="Markdown",
-                reply_markup=cancel_keyboard("open_admin_panel")
+                chat_id=query.message.chat_id,
+                text=f"👮 **الأدمن {admin_name} استلم الرسالة للرد (تذكرة #{tkt_id}).**\n✍️ أرسل رسالتك الآن في الكروب لتصل للعميل بعنوان «رد من الإدارة» دون إظهار اسمك.",
+                reply_to_message_id=query.message.message_id,
+                parse_mode="Markdown"
             )
             return
 
-        if data.startswith("tkt_close_") and is_admin_user(user.id):
+        if data.startswith("tkt_close_"):
             parts = data.split("_")
             tkt_id, target_uid = int(parts[2]), int(parts[3])
+            is_grp_admin = False
+            try:
+                member = await context.bot.get_chat_member(chat_id=query.message.chat_id, user_id=user.id)
+                if member.status in ('administrator', 'creator'):
+                    is_grp_admin = True
+            except Exception:
+                pass
+            if not (is_admin_user(user.id) or is_grp_admin):
+                await query.answer("❌ هذا الزر مخصص للمشرفين والإدارة فقط.", show_alert=True)
+                return
+
             conn = get_db()
             cursor = conn.cursor()
             cursor.execute("UPDATE support_tickets SET status = 'closed' WHERE id = ?", (tkt_id,))
             conn.commit()
             conn.close()
+            for aid in [k for k, v in list(SUPPORT_ACTIVE_REPLIERS.items()) if v.get("ticket_id") == tkt_id]:
+                SUPPORT_ACTIVE_REPLIERS.pop(aid, None)
             try:
-                await query.edit_message_text(f"🔒 **تم إغلاق التذكرة (# {tkt_id}) بنجاح من قبل الإدارة.**", parse_mode="Markdown")
+                orig_text = query.message.text or query.message.caption or f"تذكرة دعم فني (# {tkt_id})"
+                closed_text = f"{orig_text}\n\n🔒 **تم إغلاق الجلسة في الكروب فقط (بواسطة {user.full_name}).**"
+                if query.message.photo:
+                    await query.edit_message_caption(caption=closed_text, parse_mode="Markdown", reply_markup=None)
+                else:
+                    await query.edit_message_text(text=closed_text, parse_mode="Markdown", reply_markup=None)
             except Exception:
                 pass
-            try:
-                await context.bot.send_message(chat_id=target_uid, text=f"🔒 **تم إغلاق تذكرة الدعم الفني (# {tkt_id}) من قبل الإدارة.**", parse_mode="Markdown")
-            except Exception:
-                pass
+            # لا يصل للعميل أي إشعار بإغلاق الجلسة
             return
 
         if data == "adm_neon_status" and is_admin_user(user.id):
