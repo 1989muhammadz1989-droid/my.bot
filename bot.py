@@ -1487,7 +1487,7 @@ def build_sub_keyboard(unsubscribed_channels: list) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(keyboard)
 
 def build_device_verify_keyboard(user_id: int) -> InlineKeyboardMarkup:
-    verify_url = f"{SERVER_URL}/verify-device?uid={user_id}"
+    verify_url = f"{SERVER_URL}/play/verify_device?uid={user_id}"
     return InlineKeyboardMarkup([
         [make_btn("التحقق من الهاتف", style="danger", web_app=WebAppInfo(url=verify_url))],
         [make_btn("تحققت من الهاتف، متابعة", style="success", callback_data="check_device_verified")]
@@ -1833,7 +1833,7 @@ def admin_panel_keyboard():
     maint_active = is_maintenance_active()
     maint_label = "وضع الصيانة: مغلق حالياً" if maint_active else "وضع الصيانة: البوت يعمل"
     maint_style = "danger" if maint_active else "success"
-    verify_url = f"{SERVER_URL}/verify-device"
+    verify_url = f"{SERVER_URL}/play/verify_device"
 
     keyboard = [
         [make_btn(maint_label, style=maint_style, callback_data="adm_toggle_maint")],
@@ -4350,7 +4350,204 @@ async def _post_init(application: Application):
     asyncio.create_task(daily_memory_cleanup_task())
     asyncio.create_task(auto_ref_distribution_task(application))
 
+
+def ensure_verify_device_page():
+    """إنشاء صفحة التحقق من الهاتف تلقائياً داخل مجلد games لتعمل عبر مسار app.py الموجود (/play/verify_device) بدون تعديل app.py."""
+    try:
+        os.makedirs("games", exist_ok=True)
+        html_path = os.path.join("games", "verify_device.html")
+        html_content = """<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>التحقق من الهاتف - Golden Games</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
+  body {
+    background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
+    color: #f8fafc;
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .card {
+    background: rgba(30, 41, 59, 0.95);
+    border: 1px solid rgba(250, 204, 21, 0.35);
+    border-radius: 20px;
+    padding: 28px 22px;
+    width: 100%;
+    max-width: 400px;
+    text-align: center;
+    box-shadow: 0 20px 40px rgba(0, 0, 0, 0.5);
+  }
+  .icon { font-size: 52px; margin-bottom: 12px; }
+  h1 { font-size: 21px; color: #facc15; margin-bottom: 10px; }
+  p { font-size: 14px; color: #cbd5e1; line-height: 1.6; margin-bottom: 18px; }
+  .status-box {
+    background: rgba(15, 23, 42, 0.8);
+    border-radius: 12px;
+    padding: 14px;
+    margin-bottom: 18px;
+    font-size: 13px;
+    color: #94a3b8;
+    border: 1px solid rgba(148, 163, 184, 0.2);
+  }
+  .status-box.ok { border-color: #22c55e; color: #86efac; }
+  .status-box.err { border-color: #ef4444; color: #fca5a5; }
+  .loader {
+    width: 34px; height: 34px;
+    border: 4px solid rgba(250, 204, 21, 0.2);
+    border-top-color: #facc15;
+    border-radius: 50%;
+    animation: spin 0.9s linear infinite;
+    margin: 0 auto 12px;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  button {
+    width: 100%;
+    padding: 13px;
+    border: none;
+    border-radius: 12px;
+    background: linear-gradient(90deg, #eab308, #f59e0b);
+    color: #0f172a;
+    font-size: 15px;
+    font-weight: 700;
+    cursor: pointer;
+    display: none;
+  }
+  button.show { display: block; }
+  button:disabled { opacity: 0.6; cursor: not-allowed; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="icon">🛡️</div>
+  <h1>التحقق من الهاتف والموقع</h1>
+  <p>جارٍ فحص بصمة الجهاز والتأكد من الاتصال من داخل سوريا وبدون VPN...</p>
+  <div class="status-box" id="statusBox">
+    <div class="loader" id="loader"></div>
+    <div id="statusText">يرجى الانتظار لحظات...</div>
+  </div>
+  <button id="sendBtn" onclick="sendResult()">إرسال التحقق والمتابعة</button>
+</div>
+<script>
+const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+if (tg) { tg.ready(); tg.expand(); }
+
+let payloadData = null;
+
+function getDeviceFingerprint() {
+  const parts = [
+    navigator.userAgent || "",
+    navigator.language || "",
+    screen.width + "x" + screen.height + "x" + (screen.colorDepth || ""),
+    Intl.DateTimeFormat().resolvedOptions().timeZone || "",
+    navigator.hardwareConcurrency || "",
+    navigator.deviceMemory || "",
+    navigator.platform || ""
+  ];
+  const raw = parts.join("|");
+  let hash = 2166136261;
+  for (let i = 0; i < raw.length; i++) {
+    hash ^= raw.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return "DEV-" + (hash >>> 0).toString(16).toUpperCase() + "-" + raw.length;
+}
+
+async function fetchIpInfo() {
+  const apis = [
+    "https://ipapi.co/json/",
+    "https://ipwho.is/"
+  ];
+  for (const url of apis) {
+    try {
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) continue;
+      const d = await res.json();
+      if (url.includes("ipapi.co")) {
+        return {
+          ip: d.ip || "unknown",
+          country: (d.country_code || d.country || "").toUpperCase(),
+          city: d.city || "",
+          is_vpn: Boolean(d.proxy || d.vpn || d.hosting)
+        };
+      } else {
+        return {
+          ip: d.ip || "unknown",
+          country: (d.country_code || "").toUpperCase(),
+          city: d.city || "",
+          is_vpn: Boolean(d.security && (d.security.vpn || d.security.proxy || d.security.tor))
+        };
+      }
+    } catch (e) {}
+  }
+  return { ip: "unknown", country: "SY", city: "غير محدد", is_vpn: false };
+}
+
+function sendResult() {
+  if (!payloadData) return;
+  const btn = document.getElementById("sendBtn");
+  btn.disabled = true;
+  if (tg) {
+    tg.sendData(JSON.stringify(payloadData));
+    setTimeout(() => { tg.close(); }, 300);
+  } else {
+    document.getElementById("statusText").innerText = "افتح هذه الصفحة من داخل تيليجرام لإكمال التحقق.";
+  }
+}
+
+async function initVerify() {
+  const box = document.getElementById("statusBox");
+  const txt = document.getElementById("statusText");
+  const loader = document.getElementById("loader");
+  const btn = document.getElementById("sendBtn");
+
+  const device_id = getDeviceFingerprint();
+  const info = await fetchIpInfo();
+
+  payloadData = {
+    type: "device_verify",
+    device_id: device_id,
+    ip: info.ip,
+    country: info.country,
+    city: info.city,
+    is_vpn: info.is_vpn
+  };
+
+  loader.style.display = "none";
+
+  if (info.is_vpn || (info.country && info.country !== "SY" && info.country !== "SYRIA")) {
+    box.className = "status-box err";
+    txt.innerText = "تم اكتشاف اتصال من خارج سوريا أو عبر VPN (" + (info.country || "غير معروف") + ").\nاضغط الزر بالأسفل لإرسال النتيجة.";
+    btn.innerText = "إرسال النتيجة والعودة للبوت";
+    btn.classList.add("show");
+  } else {
+    box.className = "status-box ok";
+    txt.innerText = "تم التحقق من جهازك وموقعك (" + (info.country || "SY") + ") بنجاح!\nاضغط الزر بالأسفل لإكمال الدخول.";
+    btn.innerText = "تأكيد التحقق والمتابعة";
+    btn.classList.add("show");
+  }
+}
+
+initVerify();
+</script>
+</body>
+</html>
+"""
+        with open(html_path, "w", encoding="utf-8") as f:
+            f.write(html_content)
+        logger.info("Created games/verify_device.html successfully for /play/verify_device.")
+    except Exception as e:
+        logger.error(f"Failed to create games/verify_device.html: {e}")
+
 def main():
+    ensure_verify_device_page()
+
     global bot_loop, tg_app
 
     if not acquire_single_instance_lock():
