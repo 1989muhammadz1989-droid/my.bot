@@ -47,7 +47,7 @@ RAW_SERVER_URL = os.getenv("SERVER_URL", "https://my-bot-j658.onrender.com")
 extracted_urls = re.findall(r'https?://[^\s\)\]]+', RAW_SERVER_URL)
 SERVER_URL = extracted_urls[0].rstrip('/') if extracted_urls else "https://my-bot-j658.onrender.com"
 
-# دعم قاعدة بيانات خارجية من Neon.tech (PostgreSQL) اختيارياً عند ضبط DATABASE_URL
+# دعم قاعدة بيانات خارجية من Neon.tech (PostgreSQL) عند ضبط DATABASE_URL
 RAW_DATABASE_URL = os.getenv("DATABASE_URL", "").strip().strip('"').strip("'")
 if RAW_DATABASE_URL.startswith("DATABASE_URL="):
     RAW_DATABASE_URL = RAW_DATABASE_URL.split("=", 1)[1].strip().strip('"').strip("'")
@@ -116,18 +116,15 @@ async def daily_memory_cleanup_task():
         try:
             await asyncio.sleep(86400)  # 24 ساعة
             now = time.time()
-            # 1. تنظيف سجل النقرات القديمة
             cutoff = now - 3600
             for k in [uid for uid, ts in list(USER_LAST_CLICK.items()) if ts < cutoff]:
                 USER_LAST_CLICK.pop(k, None)
-            # 2. تفريغ الكاش المؤقت
             SETTINGS_CACHE.clear()
             BUTTONS_CACHE.clear()
             CHANNELS_CACHE["data"] = None
             CHANNELS_CACHE["ts"] = 0
             ADMINS_CACHE["data"] = None
             ADMINS_CACHE["ts"] = 0
-            # 3. تنظيف السجلات القديمة وتصغير قاعدة SQLite
             try:
                 conn = get_db()
                 cursor = conn.cursor()
@@ -137,7 +134,6 @@ async def daily_memory_cleanup_task():
                 conn.close()
             except Exception as db_e:
                 logger.warning(f"Daily DB cleanup warning: {db_e}")
-            # 4. تحرير الذاكرة غير المستخدمة في Python
             collected = gc.collect()
             logger.info(f"[Memory Cleanup] Daily cleanup completed. GC collected {collected} objects.")
         except Exception as e:
@@ -178,15 +174,11 @@ DEFAULT_BUTTONS = {
 }
 
 # ----------------------------------------------------
-# 5. الربط بقاعدة البيانات الموحدة (SQLite database.db) + مزامنة اختيارية مع Neon PostgreSQL
+# 5. الربط بقاعدة البيانات الموحدة (SQLite database.db) + مزامنة كاملة مع Neon PostgreSQL
 # ----------------------------------------------------
 DB_FILE = "database.db"
 
 def get_db():
-    """
-    يبقي الاتصال المباشر بـ SQLite (database.db) حتى يظل متصلاً بنفس السيرفر وخوارزمية العجلة
-    في app.py دون أي انقطاع.
-    """
     conn = sqlite3.connect(DB_FILE, timeout=30, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
@@ -212,6 +204,7 @@ def get_neon_conn():
         return None
 
 def init_neon_db():
+    """إنشاء جميع جداول المزامنة في PostgreSQL (Neon.tech) لحفظ المستخدمين وإعدادات لوحة الإدارة."""
     if not USE_NEON:
         return
     try:
@@ -228,21 +221,184 @@ def init_neon_db():
                 free_spins INTEGER DEFAULT 0,
                 games_played INTEGER DEFAULT 0,
                 total_spent DOUBLE PRECISION DEFAULT 0.0,
+                referred_by BIGINT,
+                referral_code TEXT,
                 referrals_count INTEGER DEFAULT 0,
                 active_referrals_count INTEGER DEFAULT 0,
+                referral_mode TEXT,
+                is_verified INTEGER DEFAULT 0,
+                phone_verified INTEGER DEFAULT 0,
+                welcome_bonus_claimed INTEGER DEFAULT 0,
+                referral_credited INTEGER DEFAULT 0,
                 is_banned INTEGER DEFAULT 0,
+                captcha_answer TEXT,
+                step TEXT DEFAULT 'start',
+                custom_boost DOUBLE PRECISION DEFAULT 0.0,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        # التأكد من إضافة الأعمدة الجديدة في حال كان الجدول موجوداً مسبقاً
+        alter_cols = [
+            ("referred_by", "BIGINT"),
+            ("referral_code", "TEXT"),
+            ("referral_mode", "TEXT"),
+            ("is_verified", "INTEGER DEFAULT 0"),
+            ("phone_verified", "INTEGER DEFAULT 0"),
+            ("welcome_bonus_claimed", "INTEGER DEFAULT 0"),
+            ("referral_credited", "INTEGER DEFAULT 0"),
+            ("captcha_answer", "TEXT"),
+            ("step", "TEXT DEFAULT 'start'"),
+            ("custom_boost", "DOUBLE PRECISION DEFAULT 0.0"),
+        ]
+        for cname, ctype in alter_cols:
+            try:
+                cur.execute(f"ALTER TABLE users_sync ADD COLUMN IF NOT EXISTS {cname} {ctype}")
+            except Exception:
+                nconn.rollback()
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS settings_sync (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS admins_sync (
+                user_id BIGINT PRIMARY KEY
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS channels_sync (
+                channel_id TEXT PRIMARY KEY,
+                channel_title TEXT,
+                channel_link TEXT
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS button_configs_sync (
+                btn_key TEXT PRIMARY KEY,
+                label TEXT,
+                style TEXT,
+                custom_emoji_id TEXT
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS deposit_methods_sync (
+                id INTEGER PRIMARY KEY,
+                method_name TEXT,
+                account_details TEXT
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS offers_sync (
+                id INTEGER PRIMARY KEY,
+                title TEXT,
+                description TEXT,
+                link TEXT
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS gift_codes_sync (
+                code TEXT PRIMARY KEY,
+                amount DOUBLE PRECISION,
+                uses_left INTEGER
             )
         """)
         nconn.commit()
         cur.close()
         nconn.close()
-        logger.info("Neon PostgreSQL sync table initialized successfully.")
+        logger.info("Neon PostgreSQL sync tables initialized successfully.")
     except Exception as e:
         logger.warning(f"Failed to init Neon DB: {e}")
 
+def restore_from_neon_to_sqlite():
+    """استعادة جميع المستخدمين وإعدادات لوحة الإدارة من Neon.tech إلى SQLite عند إعادة تشغيل السيرفر على Render."""
+    if not USE_NEON:
+        return
+    try:
+        nconn = get_neon_conn()
+        if not nconn:
+            return
+        cur = nconn.cursor()
+        sconn = get_db()
+        scur = sconn.cursor()
+
+        # 1. استعادة المستخدمين وأرصدتهم
+        cur.execute("""
+            SELECT user_id, full_name, phone, balance, free_spins, games_played, total_spent,
+                   referred_by, referral_code, referrals_count, active_referrals_count, referral_mode,
+                   is_verified, phone_verified, welcome_bonus_claimed, referral_credited,
+                   is_banned, captcha_answer, step, custom_boost
+            FROM users_sync
+        """)
+        users_rows = cur.fetchall()
+        for r in users_rows:
+            scur.execute("""
+                INSERT OR REPLACE INTO users (
+                    user_id, full_name, phone, balance, free_spins, games_played, total_spent,
+                    referred_by, referral_code, referrals_count, active_referrals_count, referral_mode,
+                    is_verified, phone_verified, welcome_bonus_claimed, referral_credited,
+                    is_banned, captcha_answer, step, custom_boost, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            """, r)
+
+        # 2. استعادة إعدادات لوحة الإدارة
+        cur.execute("SELECT key, value FROM settings_sync")
+        for k, v in cur.fetchall():
+            scur.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (k, v))
+
+        # 3. استعادة الأدمنية
+        cur.execute("SELECT user_id FROM admins_sync")
+        for (aid,) in cur.fetchall():
+            scur.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (aid,))
+
+        # 4. استعادة قنوات الاشتراك الإجباري
+        cur.execute("SELECT channel_id, channel_title, channel_link FROM channels_sync")
+        ch_rows = cur.fetchall()
+        if ch_rows:
+            scur.execute("DELETE FROM channels")
+            for r in ch_rows:
+                scur.execute("INSERT OR REPLACE INTO channels (channel_id, channel_title, channel_link) VALUES (?, ?, ?)", r)
+
+        # 5. استعادة تخصيص الأزرار
+        cur.execute("SELECT btn_key, label, style, custom_emoji_id FROM button_configs_sync")
+        for r in cur.fetchall():
+            scur.execute("INSERT OR REPLACE INTO button_configs (btn_key, label, style, custom_emoji_id) VALUES (?, ?, ?, ?)", r)
+
+        # 6. استعادة وسائل الشحن
+        cur.execute("SELECT id, method_name, account_details FROM deposit_methods_sync")
+        dm_rows = cur.fetchall()
+        if dm_rows:
+            scur.execute("DELETE FROM deposit_methods")
+            for r in dm_rows:
+                scur.execute("INSERT OR REPLACE INTO deposit_methods (id, method_name, account_details) VALUES (?, ?, ?)", r)
+
+        # 7. استعادة العروض
+        cur.execute("SELECT id, title, description, link FROM offers_sync")
+        off_rows = cur.fetchall()
+        if off_rows:
+            scur.execute("DELETE FROM offers")
+            for r in off_rows:
+                scur.execute("INSERT OR REPLACE INTO offers (id, title, description, link) VALUES (?, ?, ?, ?)", r)
+
+        # 8. استعادة أكواد الهدايا
+        cur.execute("SELECT code, amount, uses_left FROM gift_codes_sync")
+        gc_rows = cur.fetchall()
+        if gc_rows:
+            scur.execute("DELETE FROM gift_codes")
+            for r in gc_rows:
+                scur.execute("INSERT OR REPLACE INTO gift_codes (code, amount, uses_left) VALUES (?, ?, ?)", r)
+
+        sconn.commit()
+        sconn.close()
+        cur.close()
+        nconn.close()
+        logger.info(f"Restored {len(users_rows)} users and admin settings from Neon PostgreSQL.")
+    except Exception as e:
+        logger.warning(f"Failed to restore from Neon DB: {e}")
+
 def sync_user_to_neon(user_data: dict):
-    """مزامنة أرصدة وبيانات اللاعب مع Neon.tech في الخلفية دون تعطيل البوت."""
+    """مزامنة أرصدة وبيانات اللاعب كاملة مع Neon.tech في الخلفية."""
     if not USE_NEON:
         return
     def _do_sync():
@@ -253,9 +409,11 @@ def sync_user_to_neon(user_data: dict):
             cur = nconn.cursor()
             cur.execute("""
                 INSERT INTO users_sync (
-                    user_id, full_name, phone, balance, free_spins,
-                    games_played, total_spent, referrals_count, active_referrals_count, is_banned, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                    user_id, full_name, phone, balance, free_spins, games_played, total_spent,
+                    referred_by, referral_code, referrals_count, active_referrals_count, referral_mode,
+                    is_verified, phone_verified, welcome_bonus_claimed, referral_credited,
+                    is_banned, captcha_answer, step, custom_boost, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
                 ON CONFLICT (user_id) DO UPDATE SET
                     full_name = EXCLUDED.full_name,
                     phone = EXCLUDED.phone,
@@ -263,9 +421,19 @@ def sync_user_to_neon(user_data: dict):
                     free_spins = EXCLUDED.free_spins,
                     games_played = EXCLUDED.games_played,
                     total_spent = EXCLUDED.total_spent,
+                    referred_by = EXCLUDED.referred_by,
+                    referral_code = EXCLUDED.referral_code,
                     referrals_count = EXCLUDED.referrals_count,
                     active_referrals_count = EXCLUDED.active_referrals_count,
+                    referral_mode = EXCLUDED.referral_mode,
+                    is_verified = EXCLUDED.is_verified,
+                    phone_verified = EXCLUDED.phone_verified,
+                    welcome_bonus_claimed = EXCLUDED.welcome_bonus_claimed,
+                    referral_credited = EXCLUDED.referral_credited,
                     is_banned = EXCLUDED.is_banned,
+                    captcha_answer = EXCLUDED.captcha_answer,
+                    step = EXCLUDED.step,
+                    custom_boost = EXCLUDED.custom_boost,
                     updated_at = CURRENT_TIMESTAMP
             """, (
                 int(user_data["user_id"]),
@@ -275,9 +443,19 @@ def sync_user_to_neon(user_data: dict):
                 int(user_data.get("free_spins", 0)),
                 int(user_data.get("games_played", 0)),
                 float(user_data.get("total_spent", 0.0)),
+                int(user_data["referred_by"]) if user_data.get("referred_by") else None,
+                user_data.get("referral_code"),
                 int(user_data.get("referrals_count", 0)),
                 int(user_data.get("active_referrals_count", 0)),
-                int(user_data.get("is_banned", 0))
+                user_data.get("referral_mode"),
+                int(user_data.get("is_verified", 0)),
+                int(user_data.get("phone_verified", 0)),
+                int(user_data.get("welcome_bonus_claimed", 0)),
+                int(user_data.get("referral_credited", 0)),
+                int(user_data.get("is_banned", 0)),
+                user_data.get("captcha_answer", ""),
+                user_data.get("step", "start"),
+                float(user_data.get("custom_boost", 0.0))
             ))
             nconn.commit()
             cur.close()
@@ -285,6 +463,96 @@ def sync_user_to_neon(user_data: dict):
         except Exception as e:
             logger.warning(f"Neon sync failed for user {user_data.get('user_id')}: {e}")
     threading.Thread(target=_do_sync, daemon=True).start()
+
+def sync_setting_to_neon(key: str, value: str):
+    if not USE_NEON:
+        return
+    def _do():
+        try:
+            nconn = get_neon_conn()
+            if not nconn:
+                return
+            cur = nconn.cursor()
+            cur.execute("""
+                INSERT INTO settings_sync (key, value) VALUES (%s, %s)
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+            """, (str(key), str(value)))
+            nconn.commit()
+            cur.close()
+            nconn.close()
+        except Exception as e:
+            logger.warning(f"Neon setting sync failed ({key}): {e}")
+    threading.Thread(target=_do, daemon=True).start()
+
+def sync_button_to_neon(btn_key: str, label: str, style: str, custom_emoji_id: str):
+    if not USE_NEON:
+        return
+    def _do():
+        try:
+            nconn = get_neon_conn()
+            if not nconn:
+                return
+            cur = nconn.cursor()
+            cur.execute("""
+                INSERT INTO button_configs_sync (btn_key, label, style, custom_emoji_id)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (btn_key) DO UPDATE SET
+                    label = EXCLUDED.label,
+                    style = EXCLUDED.style,
+                    custom_emoji_id = EXCLUDED.custom_emoji_id
+            """, (btn_key, label, style, custom_emoji_id))
+            nconn.commit()
+            cur.close()
+            nconn.close()
+        except Exception as e:
+            logger.warning(f"Neon button sync failed: {e}")
+    threading.Thread(target=_do, daemon=True).start()
+
+def sync_table_to_neon(table_name: str):
+    """مزامنة سريعة لأي جدول إداري (admins, channels, deposit_methods, offers, gift_codes) مع Neon."""
+    if not USE_NEON:
+        return
+    def _do():
+        try:
+            sconn = get_db()
+            scur = sconn.cursor()
+            nconn = get_neon_conn()
+            if not nconn:
+                sconn.close()
+                return
+            ncur = nconn.cursor()
+            if table_name == "admins":
+                rows = scur.execute("SELECT user_id FROM admins").fetchall()
+                ncur.execute("DELETE FROM admins_sync")
+                for r in rows:
+                    ncur.execute("INSERT INTO admins_sync (user_id) VALUES (%s) ON CONFLICT DO NOTHING", (r[0],))
+            elif table_name == "channels":
+                rows = scur.execute("SELECT channel_id, channel_title, channel_link FROM channels").fetchall()
+                ncur.execute("DELETE FROM channels_sync")
+                for r in rows:
+                    ncur.execute("INSERT INTO channels_sync (channel_id, channel_title, channel_link) VALUES (%s, %s, %s)", (r[0], r[1], r[2]))
+            elif table_name == "deposit_methods":
+                rows = scur.execute("SELECT id, method_name, account_details FROM deposit_methods").fetchall()
+                ncur.execute("DELETE FROM deposit_methods_sync")
+                for r in rows:
+                    ncur.execute("INSERT INTO deposit_methods_sync (id, method_name, account_details) VALUES (%s, %s, %s)", (r[0], r[1], r[2]))
+            elif table_name == "offers":
+                rows = scur.execute("SELECT id, title, description, link FROM offers").fetchall()
+                ncur.execute("DELETE FROM offers_sync")
+                for r in rows:
+                    ncur.execute("INSERT INTO offers_sync (id, title, description, link) VALUES (%s, %s, %s, %s)", (r[0], r[1], r[2], r[3]))
+            elif table_name == "gift_codes":
+                rows = scur.execute("SELECT code, amount, uses_left FROM gift_codes").fetchall()
+                ncur.execute("DELETE FROM gift_codes_sync")
+                for r in rows:
+                    ncur.execute("INSERT INTO gift_codes_sync (code, amount, uses_left) VALUES (%s, %s, %s)", (r[0], r[1], r[2]))
+            nconn.commit()
+            ncur.close()
+            nconn.close()
+            sconn.close()
+        except Exception as e:
+            logger.warning(f"Neon table sync failed ({table_name}): {e}")
+    threading.Thread(target=_do, daemon=True).start()
 
 def generate_unique_ref_code(cursor) -> str:
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -458,7 +726,6 @@ def init_db():
         )
     """)
 
-    # جدول تذاكر الدعم الفني
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS support_tickets (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -480,14 +747,12 @@ def init_db():
         ('withdraw_commission_percent', '0'),
         ('min_withdraw', '1500'),
         ('min_deposit', '50'),
-        # قنوات الإشعارات المخصصة
-        ('tx_channel_id', ''),             # قناة طلبات الشحن
-        ('withdraw_channel_id', ''),       # قناة طلبات السحب
-        ('entry_channel_id', ''),          # قناة إشعارات الدخول
-        ('ref_channel_id', ''),            # قناة إشعارات الإحالات
-        ('bonus_channel_id', ''),          # قناة إشعارات البونص الترحيبي
-        ('support_group_id', ''),          # كروب رسائل الدعم الفني (نظام التذاكر)
-        # خوارزمية عجلة الحظ
+        ('tx_channel_id', ''),
+        ('withdraw_channel_id', ''),
+        ('entry_channel_id', ''),
+        ('ref_channel_id', ''),
+        ('bonus_channel_id', ''),
+        ('support_group_id', ''),
         ('wheel_prob_luck', '25'),
         ('wheel_prob_5', '20'),
         ('wheel_prob_10', '15'),
@@ -518,7 +783,6 @@ def init_db():
         cursor.execute("INSERT INTO deposit_methods (id, method_name, account_details) VALUES (1, 'شام كاش', 'a612b862fc9960e61333d48b86d0dcd3')")
         cursor.execute("INSERT INTO deposit_methods (id, method_name, account_details) VALUES (2, 'سيريتل كاش', '00973427')")
 
-    # إبقاء قناة المبرمج فقط وإزالة قناة البوت وكروب المسابقات من الاشتراك الإجباري
     cursor.execute("DELETE FROM channels WHERE channel_id IN ('@golden_game_b', '@goldennlera')")
     cursor.execute(
         "INSERT OR IGNORE INTO channels (channel_id, channel_title, channel_link) VALUES (?, ?, ?)",
@@ -528,6 +792,7 @@ def init_db():
     conn.commit()
     conn.close()
     init_neon_db()
+    restore_from_neon_to_sqlite()
 
 init_db()
 
@@ -564,6 +829,7 @@ def set_setting(key: str, value: str):
     conn.commit()
     conn.close()
     SETTINGS_CACHE[key] = (str(value), time.time())
+    sync_setting_to_neon(key, str(value))
 
 def get_button_cfg(btn_key: str) -> dict:
     now = time.time()
@@ -597,6 +863,7 @@ def update_button_cfg(btn_key: str, label: str = None, style: str = None, custom
     conn.commit()
     conn.close()
     BUTTONS_CACHE[btn_key] = ({"label": new_label, "style": new_style, "custom_emoji_id": new_emoji}, time.time())
+    sync_button_to_neon(btn_key, new_label, new_style, new_emoji)
 
 def get_cached_channels() -> list:
     now = time.time()
@@ -676,6 +943,7 @@ def save_user(user_data: dict):
     ref_code = user_data.get("referral_code")
     if not ref_code:
         ref_code = generate_unique_ref_code(cursor)
+        user_data["referral_code"] = ref_code
     cursor.execute("""
         INSERT OR REPLACE INTO users (
             user_id, full_name, phone, balance, free_spins, games_played, total_spent,
@@ -843,7 +1111,6 @@ async def send_withdraw_to_channel(bot, w_id: int, user, method: str, acc_code: 
             make_btn("رفض", style="danger", callback_data=f"rej_w_{w_id}")
         ]
     ])
-    # إرسال طلبات السحب إلى القناة المخصصة للسحب، وإن لم تكن محددة فإلى قناة الشحن
     target_key = "withdraw_channel_id" if get_setting("withdraw_channel_id", "").strip() else "tx_channel_id"
     msg = await send_to_channel(bot, target_key, caption, reply_markup=kb)
     if msg:
@@ -918,11 +1185,6 @@ def cancel_keyboard(target="back_to_main"):
     return InlineKeyboardMarkup([[make_btn("إلغاء العملية والعودة", style="danger", callback_data=target)]])
 
 async def process_referral_on_join(user_id: int, invited_name: str, context: ContextTypes.DEFAULT_TYPE):
-    """
-    احتساب الإحالة ومنح اللفة المجانية فور انضمام المستخدم للبوت (حتى وإن لم تكن الإحالة نشطة/شاحنة)
-    عندما يكون خيار referral_spin_enabled مفعلاً.
-    يُنفذ بشكل ذري (Atomic UPDATE) في قاعدة البيانات لضمان تحديث free_spins الفعلي للسيرفر والعجلة.
-    """
     try:
         conn = get_db()
         cursor = conn.cursor()
@@ -970,7 +1232,6 @@ async def process_referral_on_join(user_id: int, invited_name: str, context: Con
         if spin_inc > 0:
             add_log(int(ref_id), f"لفة إحالة مجانية (انضمام اللاعب {user_id})", 0.0)
 
-        # إشعار صاحب الإحالة
         try:
             ref_msg = (
                 f"🎉 **تم احتساب إحالة جديدة بانضمام لاعب عبر رابطك!**\n"
@@ -982,7 +1243,6 @@ async def process_referral_on_join(user_id: int, invited_name: str, context: Con
         except Exception:
             pass
 
-        # إشعار قناة الإحالات المخصصة
         ch_msg = (
             f"🔗 **إشعار إحالة جديدة (انضمام):**\n"
             f"✨ ─────────────────── ✨\n"
@@ -997,10 +1257,6 @@ async def process_referral_on_join(user_id: int, invited_name: str, context: Con
         logger.error(f"Error processing referral on join: {e}")
 
 async def activate_referral_on_first_deposit(user_id: int, context: ContextTypes.DEFAULT_TYPE):
-    """
-    تفعيل الإحالة النشطة ومنح مكافأة الرصيد (إن كانت مفعلة) عند اعتماد أول عملية شحن.
-    (ملاحظة: اللفة المجانية تم منحها مسبقاً عند الانضمام إذا كان referral_spin_enabled == '1').
-    """
     try:
         conn = get_db()
         cursor = conn.cursor()
@@ -1085,9 +1341,6 @@ async def activate_referral_on_first_deposit(user_id: int, context: ContextTypes
         logger.error(f"Error activating referral on first deposit: {e}")
 
 async def process_welcome_bonus(user_id: int, context: ContextTypes.DEFAULT_TYPE):
-    """
-    بونص ترحيبي صارم لمرة واحدة، مع إرسال إشعار للقناة المخصصة للبونص الترحيبي فقط.
-    """
     try:
         welcome_enabled = get_setting("welcome_bonus_enabled", "1") == "1"
         if not welcome_enabled:
@@ -1137,7 +1390,6 @@ async def process_welcome_bonus(user_id: int, context: ContextTypes.DEFAULT_TYPE
                 )
             except Exception:
                 pass
-            # إشعار القناة المخصصة للبونص الترحيبي
             ch_msg = (
                 f"🎁 **إشعار استلام بونص ترحيبي:**\n"
                 f"✨ ─────────────────── ✨\n"
@@ -1447,10 +1699,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"📅 **الوقت:** `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`\n"
                 f"✨ ─────────────────── ✨"
             )
-            # إرسال إشعار الدخول للقناة المخصصة فقط
             await send_to_channel(context.bot, "entry_channel_id", entry_msg)
 
-            # احتساب الإحالة ومنح اللفة فوراً عند الانضمام (حتى وإن لم تكن نشطة)
             if ref_id:
                 await process_referral_on_join(user.id, user.full_name, context)
 
@@ -1763,7 +2013,6 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
         message = update.message
         text = message.text.strip() if message.text else ""
 
-        # معالجة رد الأدمن داخل كروب الدعم الفني (نظام التذاكر) عبر Reply
         supp_group_id = get_setting("support_group_id", "").strip()
         if supp_group_id and str(chat.id) == supp_group_id and message.reply_to_message and is_admin_user(user.id):
             replied_msg_id = message.reply_to_message.message_id
@@ -1816,6 +2065,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                 conn.commit()
                 conn.close()
                 invalidate_channels_cache()
+                sync_table_to_neon("channels")
 
                 u["step"] = "main"
                 save_user(u)
@@ -2018,6 +2268,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
             cursor.execute("INSERT OR REPLACE INTO code_restrictions (user_id, last_used) VALUES (?, ?)", (user.id, now_ts))
             conn.commit()
             conn.close()
+            sync_table_to_neon("gift_codes")
 
             add_log(user.id, f"تفعيل كود هدية {text}", amt)
             await message.reply_text(f"🎉 تم تفعيل الكود بنجاح وإضافة `{amt}` NPS لرصيدك!", reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]]))
@@ -2108,6 +2359,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                 cursor.execute("UPDATE deposit_methods SET account_details = ? WHERE id = ?", (text, m_id))
                 conn.commit()
                 conn.close()
+                sync_table_to_neon("deposit_methods")
                 u["step"] = "main"
                 save_user(u)
                 await message.reply_text(f"✅ تم تحديث حساب الشحن بنجاح إلى:\n`{text}`", reply_markup=InlineKeyboardMarkup([[make_btn("إدارة حسابات ووسائل الشحن", style="primary", callback_data="adm_dep_methods")]]))
@@ -2141,6 +2393,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                 affected = cursor.rowcount
                 conn.commit()
                 conn.close()
+                sync_table_to_neon("gift_codes")
                 u["step"] = "main"
                 save_user(u)
                 if affected > 0:
@@ -2158,6 +2411,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                     cursor.execute("INSERT INTO deposit_methods (method_name, account_details) VALUES (?, ?)", (m_name, m_det))
                     conn.commit()
                     conn.close()
+                    sync_table_to_neon("deposit_methods")
                     u["step"] = "main"
                     save_user(u)
                     await message.reply_text(f"✅ تم إضافة وسيلة الشحن: `{m_name}` بنجاح!", reply_markup=InlineKeyboardMarkup([[make_btn("إدارة حسابات ووسائل الشحن", style="primary", callback_data="adm_dep_methods")]]))
@@ -2176,6 +2430,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                     cursor.execute("INSERT INTO offers (title, description, link) VALUES (?, ?, ?)", (off_t, off_d, off_l))
                     conn.commit()
                     conn.close()
+                    sync_table_to_neon("offers")
                     u["step"] = "main"
                     save_user(u)
                     await message.reply_text(f"✅ تم إضافة العرض: **{off_t}** بنجاح!", reply_markup=InlineKeyboardMarkup([[make_btn("إدارة العروض الحالية", style="primary", callback_data="adm_offers_menu")]]))
@@ -2223,6 +2478,19 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                     updated_count = cursor.rowcount
                     conn.commit()
                     conn.close()
+                    if USE_NEON:
+                        def _sync_all():
+                            try:
+                                nconn = get_neon_conn()
+                                if nconn:
+                                    ncur = nconn.cursor()
+                                    ncur.execute("UPDATE users_sync SET free_spins = COALESCE(free_spins, 0) + %s WHERE is_banned = 0", (spins_num,))
+                                    nconn.commit()
+                                    ncur.close()
+                                    nconn.close()
+                            except Exception:
+                                pass
+                        threading.Thread(target=_sync_all, daemon=True).start()
                     u["step"] = "main"
                     save_user(u)
                     await message.reply_text(f"🎁 تم منح `{spins_num}` لفة مجانية فعلية لجميع اللاعبين ({updated_count} لاعب) بنجاح!", reply_markup=InlineKeyboardMarkup([[make_btn("خوارزمية العجلة والحظ", style="primary", callback_data="adm_sec_wheel")]]))
@@ -2354,6 +2622,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                         generated.append(c_code)
                     conn.commit()
                     conn.close()
+                    sync_table_to_neon("gift_codes")
                     u["step"] = "main"
                     save_user(u)
                     codes_str = "\n".join([f"`{c}`" for c in generated])
@@ -2371,6 +2640,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                     cursor.execute("INSERT OR REPLACE INTO gift_codes (code, amount, uses_left) VALUES (?, ?, ?)", (c_code, amt, uses))
                     conn.commit()
                     conn.close()
+                    sync_table_to_neon("gift_codes")
                     u["step"] = "main"
                     save_user(u)
                     await message.reply_text(f"🎫 **تم إنشاء الكود بنجاح!**\n🎫 **الكود:** `{c_code}`\n💰 **القيمة:** `{amt}` NPS\n🔢 **عدد مرات الاستخدام:** `{uses}`", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[make_btn("الأكواد والهدايا والعروض", style="primary", callback_data="adm_sec_codes")]]))
@@ -2476,6 +2746,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                     conn.commit()
                     conn.close()
                     invalidate_admins_cache()
+                    sync_table_to_neon("admins")
                     u["step"] = "main"
                     save_user(u)
                     await message.reply_text(f"👮 تم إعطاء صلاحيات الأدمن للمستخدم `{new_adm}` بنجاح.", reply_markup=InlineKeyboardMarkup([[make_btn("الإحصائيات والأدمنية", style="primary", callback_data="adm_sec_system")]]))
@@ -2492,6 +2763,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                     conn.commit()
                     conn.close()
                     invalidate_admins_cache()
+                    sync_table_to_neon("admins")
                     u["step"] = "main"
                     save_user(u)
                     await message.reply_text(f"❌ تم سحب صلاحيات الأدمن من المستخدم `{del_adm}`.", reply_markup=InlineKeyboardMarkup([[make_btn("الإحصائيات والأدمنية", style="primary", callback_data="adm_sec_system")]]))
@@ -2616,7 +2888,6 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             )
             return
 
-        # أزرار ضبط قنوات الإشعارات المخصصة
         ch_map = {
             "adm_set_ch_entry": ("entry_channel_id", "قناة إشعارات الدخول"),
             "adm_set_ch_ref": ("ref_channel_id", "قناة إشعارات الإحالات"),
@@ -2637,7 +2908,6 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             )
             return
 
-        # أزرار تذاكر الدعم في الكروب (رد / إغلاق)
         if data.startswith("tkt_reply_") and is_admin_user(user.id):
             parts = data.split("_")
             tkt_id, target_uid = int(parts[2]), int(parts[3])
@@ -2674,7 +2944,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 test_conn = get_neon_conn()
                 if test_conn:
                     test_conn.close()
-                    msg = "Neon.tech متصل ويعمل على مزامنة أرصدة وعدد اللاعبين!"
+                    msg = "Neon.tech متصل ويعمل على مزامنة أرصدة وعدد اللاعبين وإعدادات الإدارة!"
                 else:
                     msg = f"Neon.tech مفعل لكن الاتصال فشل: {NEON_ERROR_REASON[:150]}"
             else:
@@ -2946,6 +3216,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 conn.commit()
                 conn.close()
                 u["referral_code"] = new_code
+                sync_user_to_neon(u)
             ref_code = u.get("referral_code")
             bot_me = await context.bot.get_me()
             ref_link = f"https://t.me/{bot_me.username}?start={ref_code}"
@@ -3233,6 +3504,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 conn.commit()
                 conn.close()
                 invalidate_channels_cache()
+                sync_table_to_neon("channels")
                 await query.edit_message_text(f"✅ تم حذف القناة `{ch_id}`.", reply_markup=InlineKeyboardMarkup([[make_btn("قنوات الاشتراك الإجباري", style="primary", callback_data="adm_channels_menu")]]))
                 return
 
@@ -3272,6 +3544,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 cursor.execute("DELETE FROM deposit_methods WHERE id = ?", (m_id,))
                 conn.commit()
                 conn.close()
+                sync_table_to_neon("deposit_methods")
                 await query.edit_message_text(f"✅ تم حذف وسيلة #{m_id}.", reply_markup=InlineKeyboardMarkup([[make_btn("إدارة حسابات ووسائل الشحن", style="primary", callback_data="adm_dep_methods")]]))
                 return
 
@@ -3340,6 +3613,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 cursor.execute("DELETE FROM offers WHERE id = ?", (off_id,))
                 conn.commit()
                 conn.close()
+                sync_table_to_neon("offers")
                 await query.edit_message_text(f"✅ تم حذف العرض #{off_id}.", reply_markup=InlineKeyboardMarkup([[make_btn("إدارة العروض الحالية", style="primary", callback_data="adm_offers_menu")]]))
                 return
 
@@ -3377,6 +3651,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 cursor.execute("DELETE FROM gift_codes WHERE code = ?", (c_code,))
                 conn.commit()
                 conn.close()
+                sync_table_to_neon("gift_codes")
                 await query.edit_message_text(f"✅ تم إلغاء الكود `{c_code}`.", reply_markup=InlineKeyboardMarkup([[make_btn("الأكواد النشطة وإلغاء كود", style="primary", callback_data="adm_active_codes")]]))
                 return
 
@@ -3536,13 +3811,11 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 # 18. نقطة التشغيل الرئيسية (مع قفل النسخة الواحدة ومسح الجلسات السابقة وتنظيف الذاكرة)
 # ----------------------------------------------------
 async def _post_init(application: Application):
-    # مسح أي جلسات Webhook قديمة لمنع التعارض
     try:
         await application.bot.delete_webhook(drop_pending_updates=True)
         logger.info("Cleared old webhook and pending updates.")
     except Exception as e:
         logger.warning(f"delete_webhook warning: {e}")
-    # تشغيل مهمة تفريغ الذاكرة اليومية
     asyncio.create_task(daily_memory_cleanup_task())
 
 def main():
