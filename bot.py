@@ -7,7 +7,10 @@ import asyncio
 import re
 import json
 import time
+import gc
 import sqlite3
+import threading
+import fcntl
 from datetime import datetime
 
 from telegram import (
@@ -44,8 +47,37 @@ RAW_SERVER_URL = os.getenv("SERVER_URL", "https://my-bot-j658.onrender.com")
 extracted_urls = re.findall(r'https?://[^\s\)\]]+', RAW_SERVER_URL)
 SERVER_URL = extracted_urls[0].rstrip('/') if extracted_urls else "https://my-bot-j658.onrender.com"
 
+# دعم قاعدة بيانات خارجية من Neon.tech (PostgreSQL) اختيارياً عند ضبط DATABASE_URL
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+USE_NEON = bool(DATABASE_URL and (DATABASE_URL.startswith("postgres://") or DATABASE_URL.startswith("postgresql://")))
+if USE_NEON:
+    try:
+        import psycopg2
+        import psycopg2.extras
+    except ImportError:
+        logger.warning("psycopg2 غير مثبت! سيتم استخدام SQLite المحلي database.db. ثبّت psycopg2-binary لتفعيل Neon.")
+        USE_NEON = False
+
 # ----------------------------------------------------
-# 2. تخفيف الضغط وحماية السبام مع تنظيف الذاكرة تلقائياً
+# 2. قفل النسخة الواحدة (Single Instance Lock) لمنع تكرار التشغيل مع gunicorn app:app
+# ----------------------------------------------------
+_INSTANCE_LOCK_FD = None
+
+def acquire_single_instance_lock() -> bool:
+    global _INSTANCE_LOCK_FD
+    lock_path = "/tmp/golden_games_bot.lock"
+    try:
+        _INSTANCE_LOCK_FD = open(lock_path, "w")
+        fcntl.flock(_INSTANCE_LOCK_FD, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _INSTANCE_LOCK_FD.write(str(os.getpid()))
+        _INSTANCE_LOCK_FD.flush()
+        return True
+    except (IOError, OSError):
+        logger.warning("يوجد نسخة أخرى من البوت تعمل بالفعل في هذه العملية/السيرفر. تم إيقاف تشغيل النسخة المكررة.")
+        return False
+
+# ----------------------------------------------------
+# 3. تخفيف الضغط وحماية السبام وتفريغ الذاكرة اليومي
 # ----------------------------------------------------
 USER_LAST_CLICK = {}
 RATE_LIMIT_INTERVAL = 0.6
@@ -62,14 +94,45 @@ def is_rate_limited(user_id: int) -> bool:
     USER_LAST_CLICK[user_id] = now
     return False
 
+async def daily_memory_cleanup_task():
+    """
+    تفريغ الذاكرة المؤقتة والبيانات غير اللازمة يومياً (كل 24 ساعة) لمنع امتلاء ذاكرة Render.
+    """
+    while True:
+        try:
+            await asyncio.sleep(86400)  # 24 ساعة
+            now = time.time()
+            # 1. تنظيف سجل النقرات القديمة
+            cutoff = now - 3600
+            for k in [uid for uid, ts in list(USER_LAST_CLICK.items()) if ts < cutoff]:
+                USER_LAST_CLICK.pop(k, None)
+            # 2. تفريغ الكاش المؤقت
+            SETTINGS_CACHE.clear()
+            BUTTONS_CACHE.clear()
+            CHANNELS_CACHE["data"] = None
+            CHANNELS_CACHE["ts"] = 0
+            ADMINS_CACHE["data"] = None
+            ADMINS_CACHE["ts"] = 0
+            # 3. تنظيف السجلات القديمة وتصغير قاعدة SQLite
+            try:
+                conn = get_db()
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM logs WHERE created_at < datetime('now', '-30 days')")
+                conn.commit()
+                cursor.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                conn.close()
+            except Exception as db_e:
+                logger.warning(f"Daily DB cleanup warning: {db_e}")
+            # 4. تحرير الذاكرة غير المستخدمة في Python
+            collected = gc.collect()
+            logger.info(f"[Memory Cleanup] Daily cleanup completed. GC collected {collected} objects.")
+        except Exception as e:
+            logger.error(f"Error in daily_memory_cleanup_task: {e}")
+
 # ----------------------------------------------------
-# 3. دعم الأزرار الملونة (Bot API 9.4+) والإيموجي المخصص
+# 4. دعم الأزرار الملونة (Bot API 9.4+) والإيموجي المخصص
 # ----------------------------------------------------
 def make_btn(text: str, style: str = None, custom_emoji_id: str = None, **kwargs) -> InlineKeyboardButton:
-    """
-    إنشاء زر حديث يدعم الألوان (primary, success, danger) والإيموجي المخصص (custom_emoji_id)
-    مع التوافق التلقائي مع أي إصدار من مكتبة python-telegram-bot.
-    """
     api_kwargs = {}
     if style in ("primary", "success", "danger"):
         api_kwargs["style"] = style
@@ -101,11 +164,15 @@ DEFAULT_BUTTONS = {
 }
 
 # ----------------------------------------------------
-# 4. الربط المباشر بقاعدة بيانات SQLite الموحدة (database.db)
+# 5. الربط بقاعدة البيانات الموحدة (SQLite database.db) + مزامنة اختيارية مع Neon PostgreSQL
 # ----------------------------------------------------
 DB_FILE = "database.db"
 
 def get_db():
+    """
+    يبقي الاتصال المباشر بـ SQLite (database.db) حتى يظل متصلاً بنفس السيرفر وخوارزمية العجلة
+    في app.py دون أي انقطاع.
+    """
     conn = sqlite3.connect(DB_FILE, timeout=30, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
@@ -113,6 +180,90 @@ def get_db():
     conn.execute("PRAGMA cache_size=-16000;")
     conn.execute("PRAGMA temp_store=MEMORY;")
     return conn
+
+def get_neon_conn():
+    if not USE_NEON:
+        return None
+    try:
+        return psycopg2.connect(DATABASE_URL, sslmode="require")
+    except Exception as e:
+        logger.warning(f"Neon PostgreSQL connection failed: {e}")
+        return None
+
+def init_neon_db():
+    if not USE_NEON:
+        return
+    try:
+        nconn = get_neon_conn()
+        if not nconn:
+            return
+        cur = nconn.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS users_sync (
+                user_id BIGINT PRIMARY KEY,
+                full_name TEXT,
+                phone TEXT,
+                balance DOUBLE PRECISION DEFAULT 0.0,
+                free_spins INTEGER DEFAULT 0,
+                games_played INTEGER DEFAULT 0,
+                total_spent DOUBLE PRECISION DEFAULT 0.0,
+                referrals_count INTEGER DEFAULT 0,
+                active_referrals_count INTEGER DEFAULT 0,
+                is_banned INTEGER DEFAULT 0,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        nconn.commit()
+        cur.close()
+        nconn.close()
+        logger.info("Neon PostgreSQL sync table initialized successfully.")
+    except Exception as e:
+        logger.warning(f"Failed to init Neon DB: {e}")
+
+def sync_user_to_neon(user_data: dict):
+    """مزامنة أرصدة وبيانات اللاعب مع Neon.tech في الخلفية دون تعطيل البوت."""
+    if not USE_NEON:
+        return
+    def _do_sync():
+        try:
+            nconn = get_neon_conn()
+            if not nconn:
+                return
+            cur = nconn.cursor()
+            cur.execute("""
+                INSERT INTO users_sync (
+                    user_id, full_name, phone, balance, free_spins,
+                    games_played, total_spent, referrals_count, active_referrals_count, is_banned, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                ON CONFLICT (user_id) DO UPDATE SET
+                    full_name = EXCLUDED.full_name,
+                    phone = EXCLUDED.phone,
+                    balance = EXCLUDED.balance,
+                    free_spins = EXCLUDED.free_spins,
+                    games_played = EXCLUDED.games_played,
+                    total_spent = EXCLUDED.total_spent,
+                    referrals_count = EXCLUDED.referrals_count,
+                    active_referrals_count = EXCLUDED.active_referrals_count,
+                    is_banned = EXCLUDED.is_banned,
+                    updated_at = CURRENT_TIMESTAMP
+            """, (
+                int(user_data["user_id"]),
+                user_data.get("full_name", "لاعب"),
+                user_data.get("phone", ""),
+                float(user_data.get("balance", 0.0)),
+                int(user_data.get("free_spins", 0)),
+                int(user_data.get("games_played", 0)),
+                float(user_data.get("total_spent", 0.0)),
+                int(user_data.get("referrals_count", 0)),
+                int(user_data.get("active_referrals_count", 0)),
+                int(user_data.get("is_banned", 0))
+            ))
+            nconn.commit()
+            cur.close()
+            nconn.close()
+        except Exception as e:
+            logger.warning(f"Neon sync failed for user {user_data.get('user_id')}: {e}")
+    threading.Thread(target=_do_sync, daemon=True).start()
 
 def generate_unique_ref_code(cursor) -> str:
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -179,7 +330,6 @@ def init_db():
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_banned ON users(is_banned);")
     cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_ref_code ON users(referral_code) WHERE referral_code IS NOT NULL;")
 
-    # تأمين رمز إحالة فريد لكل مستخدم حالي لا يحتوي على معرف حسابه
     cursor.execute("SELECT user_id FROM users WHERE referral_code IS NULL OR referral_code = ''")
     for row in cursor.fetchall():
         new_code = generate_unique_ref_code(cursor)
@@ -287,6 +437,17 @@ def init_db():
         )
     """)
 
+    # جدول تذاكر الدعم الفني
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS support_tickets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            group_msg_id INTEGER,
+            status TEXT DEFAULT 'open',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
     defaults = [
         ('maintenance_mode', '1'),
         ('welcome_bonus', '50'),
@@ -298,7 +459,14 @@ def init_db():
         ('withdraw_commission_percent', '0'),
         ('min_withdraw', '1500'),
         ('min_deposit', '50'),
-        ('tx_channel_id', ''),
+        # قنوات الإشعارات المخصصة
+        ('tx_channel_id', ''),             # قناة طلبات الشحن
+        ('withdraw_channel_id', ''),       # قناة طلبات السحب
+        ('entry_channel_id', ''),          # قناة إشعارات الدخول
+        ('ref_channel_id', ''),            # قناة إشعارات الإحالات
+        ('bonus_channel_id', ''),          # قناة إشعارات البونص الترحيبي
+        ('support_group_id', ''),          # كروب رسائل الدعم الفني (نظام التذاكر)
+        # خوارزمية عجلة الحظ
         ('wheel_prob_luck', '25'),
         ('wheel_prob_5', '20'),
         ('wheel_prob_10', '15'),
@@ -329,21 +497,21 @@ def init_db():
         cursor.execute("INSERT INTO deposit_methods (id, method_name, account_details) VALUES (1, 'شام كاش', 'a612b862fc9960e61333d48b86d0dcd3')")
         cursor.execute("INSERT INTO deposit_methods (id, method_name, account_details) VALUES (2, 'سيريتل كاش', '00973427')")
 
-    req_channels = [
-        ('@lerafree', 'قناة المبرمج', 'https://t.me/lerafree'),
-        ('@golden_game_b', 'قناة البوت', 'https://t.me/golden_game_b'),
-        ('@goldennlera', 'كروب المسابقات', 'https://t.me/goldennlera')
-    ]
-    for ch_id, ch_title, ch_link in req_channels:
-        cursor.execute("INSERT OR IGNORE INTO channels (channel_id, channel_title, channel_link) VALUES (?, ?, ?)", (ch_id, ch_title, ch_link))
+    # إبقاء قناة المبرمج فقط وإزالة قناة البوت وكروب المسابقات من الاشتراك الإجباري
+    cursor.execute("DELETE FROM channels WHERE channel_id IN ('@golden_game_b', '@goldennlera')")
+    cursor.execute(
+        "INSERT OR IGNORE INTO channels (channel_id, channel_title, channel_link) VALUES (?, ?, ?)",
+        ('@lerafree', 'قناة المبرمج', 'https://t.me/lerafree')
+    )
 
     conn.commit()
     conn.close()
+    init_neon_db()
 
 init_db()
 
 # ----------------------------------------------------
-# 5. ذاكرة تخزين مؤقتة خفيفة (Cache) لتخفيف ضغط الاستعلامات
+# 6. ذاكرة تخزين مؤقتة خفيفة (Cache)
 # ----------------------------------------------------
 SETTINGS_CACHE = {}
 BUTTONS_CACHE = {}
@@ -353,11 +521,6 @@ BROADCAST_STATE = {"running": False, "sent": 0, "failed": 0, "total": 0}
 
 bot_loop = None
 tg_app = None
-
-def run_coro_in_bot_loop(coro):
-    if bot_loop and bot_loop.is_running():
-        return asyncio.run_coroutine_threadsafe(coro, bot_loop)
-    return None
 
 def get_setting(key: str, default: str = "") -> str:
     now = time.time()
@@ -528,6 +691,7 @@ def save_user(user_data: dict):
     ))
     conn.commit()
     conn.close()
+    sync_user_to_neon(user_data)
 
 def create_user(user_id: int, full_name: str, referred_by=None, step="start"):
     existing = get_user(user_id)
@@ -571,7 +735,7 @@ def add_log(user_id: int, action: str, amount: float = 0.0):
     conn.close()
 
 # ----------------------------------------------------
-# 6. إشعارات القناة والتحقق
+# 7. إشعارات القنوات المخصصة فقط (دون إرسال إشعارات للبوت)
 # ----------------------------------------------------
 async def is_bot_admin_in_channel(bot, channel_id_or_username: str) -> bool:
     try:
@@ -584,42 +748,44 @@ async def is_bot_admin_in_channel(bot, channel_id_or_username: str) -> bool:
         logger.warning(f"Bot status check in channel '{channel_id_or_username}' failed: {e}")
         return False
 
-async def send_deposit_to_channel(bot, dep_id: int, user, method: str, amount: float, tx_id: str, photo_file_id: str = None):
+async def send_to_channel(bot, setting_key: str, text: str, reply_markup=None, photo_file_id: str = None):
     try:
-        ch_id = get_setting("tx_channel_id", "").strip()
-        if not ch_id or not await is_bot_admin_in_channel(bot, ch_id):
-            return 0
-
-        caption = (
-            f"📥 **طلب شحن جديد (# {dep_id})** ⚡\n"
-            f"✨ ─────────────────── ✨\n"
-            f"👤 **اللاعب:** {user.full_name}\n"
-            f"🆔 **المعرف:** `{user.id}`\n"
-            f"💳 **وسيلة الشحن:** {method}\n"
-            f"💰 **المبلغ المطلوب:** `{amount:,.2f}` NPS\n"
-            f"📝 **الإشعار/العملية:** `{tx_id}`\n"
-            f"⏳ **الحالة:** قيد المراجعة\n"
-            f"✨ ─────────────────── ✨"
-        )
-        kb = InlineKeyboardMarkup([
-            [
-                make_btn("موافقة وتعبئة", style="success", callback_data=f"app_dep_{dep_id}"),
-                make_btn("رفض", style="danger", callback_data=f"rej_dep_{dep_id}")
-            ]
-        ])
+        ch_id = get_setting(setting_key, "").strip()
+        if not ch_id:
+            return None
         if photo_file_id:
-            msg = await bot.send_photo(chat_id=ch_id, photo=photo_file_id, caption=caption, parse_mode="Markdown", reply_markup=kb)
-        else:
-            msg = await bot.send_message(chat_id=ch_id, text=caption, parse_mode="Markdown", reply_markup=kb)
+            return await bot.send_photo(chat_id=ch_id, photo=photo_file_id, caption=text, parse_mode="Markdown", reply_markup=reply_markup)
+        return await bot.send_message(chat_id=ch_id, text=text, parse_mode="Markdown", reply_markup=reply_markup)
+    except Exception as e:
+        logger.error(f"Error sending notice to {setting_key}: {e}")
+        return None
 
+async def send_deposit_to_channel(bot, dep_id: int, user, method: str, amount: float, tx_id: str, photo_file_id: str = None):
+    caption = (
+        f"📥 **طلب شحن جديد (# {dep_id})** ⚡\n"
+        f"✨ ─────────────────── ✨\n"
+        f"👤 **اللاعب:** {user.full_name}\n"
+        f"🆔 **المعرف:** `{user.id}`\n"
+        f"💳 **وسيلة الشحن:** {method}\n"
+        f"💰 **المبلغ المطلوب:** `{amount:,.2f}` NPS\n"
+        f"📝 **الإشعار/العملية:** `{tx_id}`\n"
+        f"⏳ **الحالة:** قيد المراجعة\n"
+        f"✨ ─────────────────── ✨"
+    )
+    kb = InlineKeyboardMarkup([
+        [
+            make_btn("موافقة وتعبئة", style="success", callback_data=f"app_dep_{dep_id}"),
+            make_btn("رفض", style="danger", callback_data=f"rej_dep_{dep_id}")
+        ]
+    ])
+    msg = await send_to_channel(bot, "tx_channel_id", caption, reply_markup=kb, photo_file_id=photo_file_id)
+    if msg:
         conn = get_db()
         cursor = conn.cursor()
         cursor.execute("UPDATE deposits SET channel_msg_id = ? WHERE id = ?", (msg.message_id, dep_id))
         conn.commit()
         conn.close()
         return msg.message_id
-    except Exception as e:
-        logger.error(f"Error sending deposit notice to channel: {e}")
     return 0
 
 async def notify_channel_deposit_status(bot, dep: dict, status: str):
@@ -628,74 +794,63 @@ async def notify_channel_deposit_status(bot, dep: dict, status: str):
         if not ch_id or not dep.get("channel_msg_id"):
             return
         status_text = "✅ **تمت الموافقة على الشحن وتعبئة الرصيد بنجاح!**" if status == "approved" else "❌ **تم رفض طلب الشحن.**"
-        try:
-            await bot.send_message(
-                chat_id=ch_id,
-                text=f"{status_text}\n📋 طلب رقم #{dep['id']} للعميل `{dep['user_id']}`",
-                reply_to_message_id=dep["channel_msg_id"],
-                parse_mode="Markdown"
-            )
-        except Exception as e:
-            logger.warning(f"Failed to send deposit channel reply: {e}")
+        await bot.send_message(
+            chat_id=ch_id,
+            text=f"{status_text}\n📋 طلب رقم #{dep['id']} للعميل `{dep['user_id']}`",
+            reply_to_message_id=dep["channel_msg_id"],
+            parse_mode="Markdown"
+        )
     except Exception as e:
-        logger.error(f"Error in notify_channel_deposit_status: {e}")
+        logger.warning(f"Failed to send deposit channel reply: {e}")
 
 async def send_withdraw_to_channel(bot, w_id: int, user, method: str, acc_code: str, amount: float, net_amount: float):
-    try:
-        ch_id = get_setting("tx_channel_id", "").strip()
-        if not ch_id or not await is_bot_admin_in_channel(bot, ch_id):
-            return 0
-
-        caption = (
-            f"💸 **طلب سحب جديد (# {w_id})** 🪙\n"
-            f"✨ ─────────────────── ✨\n"
-            f"👤 **اللاعب:** {user.full_name}\n"
-            f"🆔 **المعرف:** `{user.id}`\n"
-            f"💳 **وسيلة السحب:** {method}\n"
-            f"🔢 **الحساب/المحفظة:** `{acc_code}`\n"
-            f"💰 **المبلغ المطلوب:** `{amount:,.2f}` NPS\n"
-            f"💵 **الصافي للدفع:** `{net_amount:,.2f}` NPS\n"
-            f"⏳ **الحالة:** قيد المراجعة\n"
-            f"✨ ─────────────────── ✨"
-        )
-        kb = InlineKeyboardMarkup([
-            [
-                make_btn("موافقة ودفع", style="success", callback_data=f"app_w_{w_id}"),
-                make_btn("رفض", style="danger", callback_data=f"rej_w_{w_id}")
-            ]
-        ])
-        msg = await bot.send_message(chat_id=ch_id, text=caption, parse_mode="Markdown", reply_markup=kb)
-
+    caption = (
+        f"💸 **طلب سحب جديد (# {w_id})** 🪙\n"
+        f"✨ ─────────────────── ✨\n"
+        f"👤 **اللاعب:** {user.full_name}\n"
+        f"🆔 **المعرف:** `{user.id}`\n"
+        f"💳 **وسيلة السحب:** {method}\n"
+        f"🔢 **الحساب/المحفظة:** `{acc_code}`\n"
+        f"💰 **المبلغ المطلوب:** `{amount:,.2f}` NPS\n"
+        f"💵 **الصافي للدفع:** `{net_amount:,.2f}` NPS\n"
+        f"⏳ **الحالة:** قيد المراجعة\n"
+        f"✨ ─────────────────── ✨"
+    )
+    kb = InlineKeyboardMarkup([
+        [
+            make_btn("موافقة ودفع", style="success", callback_data=f"app_w_{w_id}"),
+            make_btn("رفض", style="danger", callback_data=f"rej_w_{w_id}")
+        ]
+    ])
+    # إرسال طلبات السحب إلى القناة المخصصة للسحب، وإن لم تكن محددة فإلى قناة الشحن
+    target_key = "withdraw_channel_id" if get_setting("withdraw_channel_id", "").strip() else "tx_channel_id"
+    msg = await send_to_channel(bot, target_key, caption, reply_markup=kb)
+    if msg:
         conn = get_db()
         cursor = conn.cursor()
         cursor.execute("UPDATE withdrawals SET channel_msg_id = ? WHERE id = ?", (msg.message_id, w_id))
         conn.commit()
         conn.close()
         return msg.message_id
-    except Exception as e:
-        logger.error(f"Error sending withdraw notice to channel: {e}")
     return 0
 
 async def notify_channel_withdrawal_status(bot, w: dict, status: str):
     try:
-        ch_id = get_setting("tx_channel_id", "").strip()
+        ch_id = get_setting("withdraw_channel_id", "").strip() or get_setting("tx_channel_id", "").strip()
         if not ch_id or not w.get("channel_msg_id"):
             return
         status_text = "✅ **تمت الموافقة على السحب وتحويل الأرباح!**" if status == "approved" else "❌ **تم رفض طلب السحب وإعادة الرصيد للعميل.**"
-        try:
-            await bot.send_message(
-                chat_id=ch_id,
-                text=f"{status_text}\n📋 طلب رقم #{w['id']} للعميل `{w['user_id']}`",
-                reply_to_message_id=w["channel_msg_id"],
-                parse_mode="Markdown"
-            )
-        except Exception as e:
-            logger.warning(f"Failed to send withdraw channel reply: {e}")
+        await bot.send_message(
+            chat_id=ch_id,
+            text=f"{status_text}\n📋 طلب رقم #{w['id']} للعميل `{w['user_id']}`",
+            reply_to_message_id=w["channel_msg_id"],
+            parse_mode="Markdown"
+        )
     except Exception as e:
-        logger.error(f"Error in notify_channel_withdrawal_status: {e}")
+        logger.warning(f"Failed to send withdraw channel reply: {e}")
 
 # ----------------------------------------------------
-# 7. التفاعل والإشعارات والاشتراك الإجباري والبونص الترحيبي الصارم ونظام الإحالة
+# 8. التفاعل والاشتراك الإجباري والبونص الترحيبي الصارم ونظام الإحالة الفعلي
 # ----------------------------------------------------
 async def send_start_reaction(context: ContextTypes.DEFAULT_TYPE, chat_id: int, message_id: int):
     try:
@@ -741,43 +896,89 @@ def build_sub_keyboard(unsubscribed_channels: list) -> InlineKeyboardMarkup:
 def cancel_keyboard(target="back_to_main"):
     return InlineKeyboardMarkup([[make_btn("إلغاء العملية والعودة", style="danger", callback_data=target)]])
 
-async def notify_admins(context_or_bot, text: str, reply_markup=None):
-    try:
-        bot = context_or_bot.bot if hasattr(context_or_bot, "bot") else context_or_bot
-        adm_ids = get_admin_ids()
-        for adm_id in adm_ids:
-            try:
-                await bot.send_message(chat_id=adm_id, text=text, parse_mode="Markdown", reply_markup=reply_markup)
-            except Exception:
-                pass
-    except Exception as e:
-        logger.error(f"Error notifying admins: {e}")
-
-async def process_referral_on_captcha_passed(user_id: int, context: ContextTypes.DEFAULT_TYPE):
+async def process_referral_on_join(user_id: int, invited_name: str, context: ContextTypes.DEFAULT_TYPE):
     """
-    عند اجتياز الكابتشا: يتم تسجيل الدعوة الأولية فقط (referrals_count) دون اعتبارها نشطة
-    ودون منح مكافأة الإحالة النشطة؛ لأن الإحالة تصبح نشطة فقط بعد إتمام أول عملية شحن ناجحة.
+    احتساب الإحالة ومنح اللفة المجانية فور انضمام المستخدم للبوت (حتى وإن لم تكن الإحالة نشطة/شاحنة)
+    عندما يكون خيار referral_spin_enabled مفعلاً.
+    يُنفذ بشكل ذري (Atomic UPDATE) في قاعدة البيانات لضمان تحديث free_spins الفعلي للسيرفر والعجلة.
     """
     try:
-        u = get_user(user_id)
-        if not u or not u.get("referred_by") or u.get("referral_mode") == "joined_counted":
+        conn = get_db()
+        cursor = conn.cursor()
+        cursor.execute("SELECT referred_by, referral_mode FROM users WHERE user_id = ?", (user_id,))
+        row = cursor.fetchone()
+        if not row:
+            conn.close()
             return
 
-        ref_id = u["referred_by"]
-        ref_user = get_user(ref_id)
-        if ref_user and ref_id != user_id:
-            ref_user["referrals_count"] = ref_user.get("referrals_count", 0) + 1
-            save_user(ref_user)
+        ref_id = row["referred_by"]
+        ref_mode = row["referral_mode"]
+        if not ref_id or int(ref_id) == int(user_id) or ref_mode == "joined_counted":
+            conn.close()
+            return
 
-        u["referral_mode"] = "joined_counted"
-        save_user(u)
+        ref_spin_enabled = get_setting("referral_spin_enabled", "1") == "1"
+        spin_inc = 1 if ref_spin_enabled else 0
+
+        cursor.execute(
+            "UPDATE users SET referral_mode = 'joined_counted', updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND (referral_mode IS NULL OR referral_mode != 'joined_counted')",
+            (user_id,)
+        )
+        if cursor.rowcount == 0:
+            conn.commit()
+            conn.close()
+            return
+
+        cursor.execute(
+            """
+            UPDATE users
+            SET referrals_count = COALESCE(referrals_count, 0) + 1,
+                free_spins = COALESCE(free_spins, 0) + ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE user_id = ?
+            """,
+            (spin_inc, int(ref_id))
+        )
+        conn.commit()
+        conn.close()
+
+        ref_user = get_user(int(ref_id))
+        if ref_user:
+            sync_user_to_neon(ref_user)
+
+        if spin_inc > 0:
+            add_log(int(ref_id), f"لفة إحالة مجانية (انضمام اللاعب {user_id})", 0.0)
+
+        # إشعار صاحب الإحالة
+        try:
+            ref_msg = (
+                f"🎉 **تم احتساب إحالة جديدة بانضمام لاعب عبر رابطك!**\n"
+                f"👤 **اللاعب:** {invited_name} (`{user_id}`)\n"
+            )
+            if spin_inc > 0:
+                ref_msg += "🎡 **تمت إضافة `1` لفة مجانية فعلية لحسابك يمكنك تدويرها في عجلة الحظ!**"
+            await context.bot.send_message(chat_id=int(ref_id), text=ref_msg, parse_mode="Markdown")
+        except Exception:
+            pass
+
+        # إشعار قناة الإحالات المخصصة
+        ch_msg = (
+            f"🔗 **إشعار إحالة جديدة (انضمام):**\n"
+            f"✨ ─────────────────── ✨\n"
+            f"👤 **المُحيل:** `{ref_id}`\n"
+            f"🆕 **اللاعب المدعو:** {invited_name} (`{user_id}`)\n"
+            f"🎁 **ما تم منحه:** {'1 لفة مجانية فعلية' if spin_inc > 0 else 'تسجيل إحالة بدون لفة (موقوف)'}\n"
+            f"📅 **الوقت:** `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`\n"
+            f"✨ ─────────────────── ✨"
+        )
+        await send_to_channel(context.bot, "ref_channel_id", ch_msg)
     except Exception as e:
-        logger.error(f"Error processing initial referral join: {e}")
+        logger.error(f"Error processing referral on join: {e}")
 
 async def activate_referral_on_first_deposit(user_id: int, context: ContextTypes.DEFAULT_TYPE):
     """
-    تفعيل الإحالة النشطة حصراً عند اعتماد أول عملية شحن للعميل المدعو عبر أي وسيلة شحن.
-    يُنفذ مرة واحدة فقط لكل عميل محال باستخدام قفل ذري في SQLite.
+    تفعيل الإحالة النشطة ومنح مكافأة الرصيد (إن كانت مفعلة) عند اعتماد أول عملية شحن.
+    (ملاحظة: اللفة المجانية تم منحها مسبقاً عند الانضمام إذا كان referral_spin_enabled == '1').
     """
     try:
         conn = get_db()
@@ -812,24 +1013,24 @@ async def activate_referral_on_first_deposit(user_id: int, context: ContextTypes
 
         ref_reward_enabled = get_setting("referral_reward_enabled", "0") == "1"
         ref_reward_amt = float(get_setting("referral_reward", "50")) if ref_reward_enabled else 0.0
-        ref_spin_enabled = get_setting("referral_spin_enabled", "1") == "1"
-
-        spin_inc = 1 if ref_spin_enabled else 0
         bal_inc = ref_reward_amt if ref_reward_amt > 0 else 0.0
 
         cursor.execute(
             """
             UPDATE users
             SET active_referrals_count = COALESCE(active_referrals_count, 0) + 1,
-                free_spins = COALESCE(free_spins, 0) + ?,
                 balance = COALESCE(balance, 0.0) + ?,
                 updated_at = CURRENT_TIMESTAMP
             WHERE user_id = ?
             """,
-            (spin_inc, bal_inc, int(ref_id))
+            (bal_inc, int(ref_id))
         )
         conn.commit()
         conn.close()
+
+        ref_user = get_user(int(ref_id))
+        if ref_user:
+            sync_user_to_neon(ref_user)
 
         if bal_inc > 0:
             add_log(int(ref_id), f"مكافأة إحالة نشطة (أول شحن للعميل {user_id})", bal_inc)
@@ -842,23 +1043,29 @@ async def activate_referral_on_first_deposit(user_id: int, context: ContextTypes
                 f"🆔 **المعرف:** `{user_id}`\n"
                 f"✅ **أتم أول عملية شحن ناجحة وتم احتسابه ضمن الإحالات النشطة!**"
             )
-            if spin_inc > 0:
-                ref_text += "\n🎡 **حصلت على 1 لفة مجانية!**"
             if bal_inc > 0:
                 ref_text += f"\n💰 **حصلت على `{bal_inc:,.2f}` NPS مكافأة!**"
             ref_text += "\n✨ ─────────────────── ✨"
             await context.bot.send_message(chat_id=int(ref_id), text=ref_text, parse_mode="Markdown")
         except Exception:
             pass
+
+        ch_msg = (
+            f"🔥 **إشعار إحالة نشطة (أول شحن):**\n"
+            f"✨ ─────────────────── ✨\n"
+            f"👤 **المُحيل:** `{ref_id}`\n"
+            f"🆕 **اللاعب المدعو:** {invited_name} (`{user_id}`)\n"
+            f"🎁 **ما تم منحه:** `{bal_inc:,.2f}` NPS\n"
+            f"📅 **الوقت:** `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`\n"
+            f"✨ ─────────────────── ✨"
+        )
+        await send_to_channel(context.bot, "ref_channel_id", ch_msg)
     except Exception as e:
         logger.error(f"Error activating referral on first deposit: {e}")
 
 async def process_welcome_bonus(user_id: int, context: ContextTypes.DEFAULT_TYPE):
     """
-    بونص ترحيبي صارم:
-    - لا يُمنح إلا إذا كان welcome_bonus_enabled == '1'
-    - يشترط اجتياز الكابتشا + توثيق رقم الهاتف + الاشتراك بكافة القنوات
-    - يُمنح مرة واحدة فقط في العمر باستخدام قفل ذري (Atomic UPDATE) على قاعدة البيانات
+    بونص ترحيبي صارم لمرة واحدة، مع إرسال إشعار للقناة المخصصة للبونص الترحيبي فقط.
     """
     try:
         welcome_enabled = get_setting("welcome_bonus_enabled", "1") == "1"
@@ -898,6 +1105,9 @@ async def process_welcome_bonus(user_id: int, context: ContextTypes.DEFAULT_TYPE
 
         if updated == 1:
             add_log(user_id, "بونص ترحيبي صارم لمرة واحدة", welcome_bonus)
+            updated_u = get_user(user_id)
+            if updated_u:
+                sync_user_to_neon(updated_u)
             try:
                 await context.bot.send_message(
                     chat_id=user_id,
@@ -906,11 +1116,22 @@ async def process_welcome_bonus(user_id: int, context: ContextTypes.DEFAULT_TYPE
                 )
             except Exception:
                 pass
+            # إشعار القناة المخصصة للبونص الترحيبي
+            ch_msg = (
+                f"🎁 **إشعار استلام بونص ترحيبي:**\n"
+                f"✨ ─────────────────── ✨\n"
+                f"👤 **اللاعب:** {u.get('full_name', 'لاعب')}\n"
+                f"🆔 **المعرف:** `{user_id}`\n"
+                f"💰 **قيمة البونص:** `{welcome_bonus:,.2f}` NPS\n"
+                f"📅 **الوقت:** `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`\n"
+                f"✨ ─────────────────── ✨"
+            )
+            await send_to_channel(context.bot, "bonus_channel_id", ch_msg)
     except Exception as e:
         logger.error(f"Error processing strict welcome bonus: {e}")
 
 # ----------------------------------------------------
-# 8. إذاعة جماعية في الخلفية بدون إيقاف عمل البوت
+# 9. إذاعة جماعية في الخلفية
 # ----------------------------------------------------
 async def run_background_broadcast(bot, admin_chat_id: int, user_ids: list, text: str = None, photo_file_id: str = None):
     if BROADCAST_STATE["running"]:
@@ -962,7 +1183,7 @@ async def run_background_broadcast(bot, admin_chat_id: int, user_ids: list, text
         BROADCAST_STATE["running"] = False
 
 # ----------------------------------------------------
-# 9. القوائم ولوحات التحكم الحديثة (أزرار بدون إيموجي + ألوان + قوائم فرعية منظمة)
+# 10. القوائم ولوحات التحكم الحديثة
 # ----------------------------------------------------
 def _cfg_btn(btn_key: str, **kwargs) -> InlineKeyboardButton:
     cfg = get_button_cfg(btn_key)
@@ -1022,7 +1243,7 @@ def admin_panel_keyboard():
         [make_btn(maint_label, style=maint_style, callback_data="adm_toggle_maint")],
         [make_btn("الأسعار والحدود والبونصات", style="primary", callback_data="adm_sec_prices"), make_btn("خوارزمية العجلة والحظ", style="primary", callback_data="adm_sec_wheel")],
         [make_btn("الشحن والسحب والطلبات", style="success", callback_data="adm_sec_finance"), make_btn("إدارة اللاعبين والأرصدة", style="primary", callback_data="adm_sec_users")],
-        [make_btn("الأكواد والهدايا والعروض", style="primary", callback_data="adm_sec_codes"), make_btn("القنوات والإشعارات", style="primary", callback_data="adm_sec_channels")],
+        [make_btn("الأكواد والهدايا والعروض", style="primary", callback_data="adm_sec_codes"), make_btn("إدارة قنوات البوت", style="primary", callback_data="adm_sec_channels")],
         [make_btn("الإذاعة والرسائل الجماعية", style="primary", callback_data="adm_sec_broadcast"), make_btn("تخصيص الأزرار والإيموجي", style="primary", callback_data="adm_sec_buttons")],
         [make_btn("الإحصائيات والأدمنية", style="primary", callback_data="adm_sec_system")],
         [make_btn("العودة للقائمة الرئيسية", style="danger", callback_data="back_to_main")]
@@ -1051,7 +1272,7 @@ def admin_sec_prices_keyboard():
          make_btn("تعديل قيمة الترحيبي", style="primary", callback_data="adm_set_welcome_amt")],
         [make_btn(f"مكافأة الإحالة ({ref_amt} NPS): {ref_status}", style="success" if ref_enabled else "danger", callback_data="adm_toggle_ref_bonus"),
          make_btn("تعديل قيمة الإحالة", style="primary", callback_data="adm_set_ref_amt")],
-        [make_btn(f"لفة الإحالة المجانية: {ref_spin_status}", style="success" if ref_spin_enabled else "danger", callback_data="adm_toggle_ref_spin")],
+        [make_btn(f"لفة الإحالة المجانية (فوري عند الانضمام): {ref_spin_status}", style="success" if ref_spin_enabled else "danger", callback_data="adm_toggle_ref_spin")],
         [make_btn(f"بونص الشحن ({dep_bonus}%)", style="primary", callback_data="adm_set_dep_bonus"),
          make_btn(f"عمولة السحب ({w_comm}%)", style="primary", callback_data="adm_set_w_commission")],
         [make_btn(f"حد الشحن الأدنى ({min_dep})", style="primary", callback_data="adm_set_min_dep"),
@@ -1098,10 +1319,20 @@ def admin_sec_codes_keyboard():
     ])
 
 def admin_sec_channels_keyboard():
-    tx_ch_val = get_setting("tx_channel_id", "") or "غير محددة"
+    entry_ch = get_setting("entry_channel_id", "") or "غير محددة"
+    ref_ch = get_setting("ref_channel_id", "") or "غير محددة"
+    tx_ch = get_setting("tx_channel_id", "") or "غير محددة"
+    w_ch = get_setting("withdraw_channel_id", "") or "غير محددة"
+    bonus_ch = get_setting("bonus_channel_id", "") or "غير محددة"
+    supp_grp = get_setting("support_group_id", "") or "غير محددة"
     return InlineKeyboardMarkup([
         [make_btn("قنوات الاشتراك الإجباري", style="primary", callback_data="adm_channels_menu")],
-        [make_btn(f"قناة الشحن والسحب: {tx_ch_val}", style="primary", callback_data="adm_set_tx_channel")],
+        [make_btn(f"قناة إشعارات الدخول: {entry_ch}", style="primary", callback_data="adm_set_ch_entry")],
+        [make_btn(f"قناة إشعارات الإحالات: {ref_ch}", style="primary", callback_data="adm_set_ch_ref")],
+        [make_btn(f"قناة طلبات الشحن: {tx_ch}", style="success", callback_data="adm_set_ch_tx")],
+        [make_btn(f"قناة طلبات السحب: {w_ch}", style="danger", callback_data="adm_set_ch_withdraw")],
+        [make_btn(f"قناة البونص الترحيبي: {bonus_ch}", style="primary", callback_data="adm_set_ch_bonus")],
+        [make_btn(f"كروب الدعم (نظام التذاكر): {supp_grp}", style="success", callback_data="adm_set_ch_support")],
         [make_btn("لوحة الإدارة العليا", style="danger", callback_data="open_admin_panel")]
     ])
 
@@ -1116,8 +1347,10 @@ def admin_sec_broadcast_keyboard():
     ])
 
 def admin_sec_system_keyboard():
+    neon_status = "متصل" if USE_NEON else "غير مفعل (SQLite محلي)"
     return InlineKeyboardMarkup([
         [make_btn("الإحصائيات الشاملة للمنصة", style="success", callback_data="adm_stats")],
+        [make_btn(f"حالة Neon.tech: {neon_status}", style="primary", callback_data="adm_neon_status")],
         [make_btn("عرض قائمة الأدمنية", style="primary", callback_data="adm_list_admins")],
         [make_btn("إضافة أدمن", style="success", callback_data="adm_add_admin"),
          make_btn("إزالة أدمن", style="danger", callback_data="adm_del_admin")],
@@ -1137,7 +1370,6 @@ def admin_sec_buttons_keyboard():
     return InlineKeyboardMarkup(kb)
 
 def admin_single_button_edit_keyboard(btn_key: str):
-    cfg = get_button_cfg(btn_key)
     return InlineKeyboardMarkup([
         [make_btn("تعديل اسم الزر", style="primary", callback_data=f"adm_btn_rename_{btn_key}")],
         [make_btn("إضافة أو تعديل إيموجي بروميوم", style="primary", callback_data=f"adm_btn_emoji_{btn_key}"),
@@ -1149,7 +1381,7 @@ def admin_single_button_edit_keyboard(btn_key: str):
     ])
 
 # ----------------------------------------------------
-# 10. المعالجات والأوامر الرئيسية
+# 11. المعالجات والأوامر الرئيسية
 # ----------------------------------------------------
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
@@ -1173,12 +1405,10 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ref_id = None
             if context.args:
                 raw_arg = context.args[0].strip()
-                # دعم الروابط المتقدمة عبر رمز الإحالة الفريد (لا ينتهي بمعرف الحساب)
                 ref_owner = get_user_by_ref_code(raw_arg)
                 if ref_owner and int(ref_owner["user_id"]) != int(user.id):
                     ref_id = int(ref_owner["user_id"])
                 elif raw_arg.isdigit():
-                    # توافق خلفي مع المعرف الرقمي فقط إذا لم يكن مطابقاً لمعرف المستخدم نفسه
                     cand = int(raw_arg)
                     if cand != user.id:
                         ref_id = cand
@@ -1188,7 +1418,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             username_str = f" (@{user.username})" if user.username else ""
             ref_msg = f"\n🔗 **تمت الإحالة بواسطة:** `{ref_id}`" if ref_id else ""
 
-            admin_entry_msg = (
+            entry_msg = (
                 f"🔔 **إشعار دخول لاعب جديد للبوت:** ✨\n"
                 f"✨ ─────────────────── ✨\n"
                 f"👤 **الاسم:** {user.full_name}{username_str}\n"
@@ -1196,7 +1426,12 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"📅 **الوقت:** `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`\n"
                 f"✨ ─────────────────── ✨"
             )
-            await notify_admins(context, admin_entry_msg)
+            # إرسال إشعار الدخول للقناة المخصصة فقط
+            await send_to_channel(context.bot, "entry_channel_id", entry_msg)
+
+            # احتساب الإحالة ومنح اللفة فوراً عند الانضمام (حتى وإن لم تكن نشطة)
+            if ref_id:
+                await process_referral_on_join(user.id, user.full_name, context)
 
             msg = (
                 f"👋 **أهلاً بك يا {user.full_name} في منصة Golden Games!** 🎮\n\n"
@@ -1250,7 +1485,51 @@ async def send_main_dashboard(chat_id, user_id, full_name, is_admin, context):
         logger.error(f"Error in send_main_dashboard: {e}")
 
 # ----------------------------------------------------
-# 11. معالجة الصور والإثباتات وصور الدعم الفني والإذاعة
+# 12. معالجة نظام تذاكر الدعم الفني وإرسالها لكروب الدعم المخصص
+# ----------------------------------------------------
+async def create_support_ticket(context: ContextTypes.DEFAULT_TYPE, user, text: str = "", photo_file_id: str = None):
+    supp_group = get_setting("support_group_id", "").strip()
+    if not supp_group:
+        logger.warning("Support group is not configured.")
+        return
+
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("INSERT INTO support_tickets (user_id, group_msg_id, status) VALUES (?, 0, 'open')", (user.id,))
+    ticket_id = cursor.lastrowid
+    conn.commit()
+    conn.close()
+
+    ticket_text = (
+        f"🎫 **تذكرة دعم فني جديدة (# {ticket_id})**\n"
+        f"✨ ─────────────────── ✨\n"
+        f"👤 **العميل:** {user.full_name}\n"
+        f"🆔 **المعرف:** `{user.id}`\n"
+        f"📝 **الرسالة:** {text or 'صورة مرفقة'}\n"
+        f"✨ ─────────────────── ✨\n"
+        f"💡 للرد على العميل: اضغط زر **رد** أو قم بالرد (Reply) على هذه الرسالة في الكروب."
+    )
+    kb = InlineKeyboardMarkup([
+        [
+            make_btn("رد", style="success", callback_data=f"tkt_reply_{ticket_id}_{user.id}"),
+            make_btn("إغلاق التذكرة", style="danger", callback_data=f"tkt_close_{ticket_id}_{user.id}")
+        ]
+    ])
+    try:
+        if photo_file_id:
+            msg = await context.bot.send_photo(chat_id=supp_group, photo=photo_file_id, caption=ticket_text, parse_mode="Markdown", reply_markup=kb)
+        else:
+            msg = await context.bot.send_message(chat_id=supp_group, text=ticket_text, parse_mode="Markdown", reply_markup=kb)
+        conn = get_db()
+        cursor = conn.cursor()
+        cursor.execute("UPDATE support_tickets SET group_msg_id = ? WHERE id = ?", (msg.message_id, ticket_id))
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        logger.error(f"Failed to send support ticket to group {supp_group}: {e}")
+
+# ----------------------------------------------------
+# 13. معالجة الصور والإثباتات وصور الدعم الفني والإذاعة
 # ----------------------------------------------------
 async def handle_photo_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
@@ -1273,30 +1552,16 @@ async def handle_photo_messages(update: Update, context: ContextTypes.DEFAULT_TY
         if step == "input_support_msg":
             u["step"] = "main"
             save_user(u)
-
+            await create_support_ticket(context, user, text=caption, photo_file_id=photo_file_id)
             await update.message.reply_text(
-                "✅ **تم إرسال صورتك ورسالتك إلى فريق الدعم الفني بنجاح.**",
+                "✅ **تم فتح تذكرة الدعم وإرسال صورتك لفريق الدعم الفني بنجاح.**",
                 reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]])
             )
-
-            kb = InlineKeyboardMarkup([[make_btn("الرد المباشر للعميل", style="success", callback_data=f"adm_rep_supp_{user.id}")]])
-            supp_caption = (
-                f"📸 **رسالة دعم مصورة من العميل:**\n"
-                f"👤 **الاسم:** {user.full_name}\n"
-                f"🆔 **المعرف:** `{user.id}`\n"
-                f"📝 **التفاصيل:** {caption}"
-            )
-            for adm_id in get_admin_ids():
-                try:
-                    await context.bot.send_photo(chat_id=adm_id, photo=photo_file_id, caption=supp_caption, parse_mode="Markdown", reply_markup=kb)
-                except Exception:
-                    pass
             return
 
         if step == "user_upload_proof":
             u["step"] = "main"
             save_user(u)
-
             msg_text = (
                 f"📸 **إثبات إصابة/فوز جديد من عميل:**\n"
                 f"✨ ─────────────────── ✨\n"
@@ -1304,11 +1569,7 @@ async def handle_photo_messages(update: Update, context: ContextTypes.DEFAULT_TY
                 f"🆔 **المعرف:** `{user.id}`\n"
                 f"📝 **التفاصيل/الوصف:** {caption}"
             )
-            for adm_id in get_admin_ids():
-                try:
-                    await context.bot.send_photo(chat_id=adm_id, photo=photo_file_id, caption=msg_text, parse_mode="Markdown")
-                except Exception:
-                    pass
+            await send_to_channel(context.bot, "entry_channel_id", msg_text, photo_file_id=photo_file_id)
             await update.message.reply_text("✅ **تم إرسال صورة الإثبات إلى الإدارة بنجاح!**", reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]]))
             return
 
@@ -1330,21 +1591,16 @@ async def handle_photo_messages(update: Update, context: ContextTypes.DEFAULT_TY
             save_user(u)
 
             await update.message.reply_text("✅ **تم تقديم طلب الشحن مع صورة الإيصال بنجاح وهو قيد المراجعة.**", reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]]))
-
             await send_deposit_to_channel(context.bot, dep_id, user, method, amt, f"إيصال مصور: {caption}", photo_file_id)
-
-            kb = InlineKeyboardMarkup([[make_btn("موافقة وتعبئة", style="success", callback_data=f"app_dep_{dep_id}"), make_btn("رفض", style="danger", callback_data=f"rej_dep_{dep_id}")]])
-            dep_text = f"📥 **طلب شحن جديد بإيصال مصور (# {dep_id}):**\n👤 {user.full_name} (`{user.id}`)\n💳 الطريقة: {method}\n💰 المبلغ: `{amt}` NPS\n📝 الوصف: {caption}"
-            await notify_admins(context, dep_text, reply_markup=kb)
             return
 
         if is_admin_user(user.id) and step.startswith("adm_input_rep_supp_"):
             target_id = int(step.replace("adm_input_rep_supp_", ""))
             try:
-                await context.bot.send_photo(chat_id=target_id, photo=photo_file_id, caption=f"💬 **رد الدعم الفني:**\n\n{caption}", parse_mode="Markdown")
+                await context.bot.send_photo(chat_id=target_id, photo=photo_file_id, caption=f"💬 **رد من الإدارة:**\n\n{caption}", parse_mode="Markdown")
                 u["step"] = "main"
                 save_user(u)
-                await update.message.reply_text(f"✅ تم إرسال الصورة والرد للعميل `{target_id}` بنجاح.", reply_markup=InlineKeyboardMarkup([[make_btn("لوحة الإدارة العليا", style="danger", callback_data="open_admin_panel")]]))
+                await update.message.reply_text(f"✅ تم إرسال الصورة والرد من الإدارة للعميل `{target_id}` بنجاح.")
             except Exception:
                 await update.message.reply_text("❌ تعذر إرسال الصورة للعميل.", reply_markup=cancel_keyboard("open_admin_panel"))
             return
@@ -1373,7 +1629,7 @@ async def handle_photo_messages(update: Update, context: ContextTypes.DEFAULT_TY
         logger.error(f"Error handling photo messages: {e}")
 
 # ----------------------------------------------------
-# 12. معالجة التواصل والتوثيق
+# 14. معالجة التواصل والتوثيق
 # ----------------------------------------------------
 async def handle_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
@@ -1382,7 +1638,6 @@ async def handle_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         contact = update.message.contact
-
         if contact.user_id != user.id:
             await update.message.reply_text("❌ يرجى مشاركة رقم هاتفك الشخصي الخاص بك فقط.")
             return
@@ -1420,11 +1675,10 @@ async def handle_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.error(f"Error handling contact: {e}")
 
 # ----------------------------------------------------
-# 13. استخراج معلومات القناة تلقائياً من رابط أو رسالة محولة
+# 15. استخراج معلومات القناة تلقائياً من رابط أو رسالة محولة
 # ----------------------------------------------------
 async def resolve_channel_from_message(bot, message) -> tuple[str, str, str]:
     chat_obj = None
-
     fwd_origin = getattr(message, "forward_origin", None)
     if fwd_origin and getattr(fwd_origin, "chat", None):
         chat_obj = fwd_origin.chat
@@ -1479,19 +1733,41 @@ async def resolve_channel_from_message(bot, message) -> tuple[str, str, str]:
     raise ValueError("invalid_channel_format")
 
 # ----------------------------------------------------
-# 14. معالجة الرسائل النصية الشاملة والتحكم بالأدمن
+# 16. معالجة الرسائل النصية الشاملة وردود كروب الدعم
 # ----------------------------------------------------
 async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         user = update.effective_user
-        if is_rate_limited(user.id):
-            return
-
+        chat = update.effective_chat
         message = update.message
         text = message.text.strip() if message.text else ""
 
+        # معالجة رد الأدمن داخل كروب الدعم الفني (نظام التذاكر) عبر Reply
+        supp_group_id = get_setting("support_group_id", "").strip()
+        if supp_group_id and str(chat.id) == supp_group_id and message.reply_to_message and is_admin_user(user.id):
+            replied_msg_id = message.reply_to_message.message_id
+            conn = get_db()
+            cursor = conn.cursor()
+            cursor.execute("SELECT id, user_id, status FROM support_tickets WHERE group_msg_id = ?", (replied_msg_id,))
+            tkt = cursor.fetchone()
+            conn.close()
+            if tkt and tkt["status"] == "open":
+                try:
+                    await context.bot.send_message(
+                        chat_id=int(tkt["user_id"]),
+                        text=f"💬 **رد من الإدارة:**\n\n{text}",
+                        parse_mode="Markdown"
+                    )
+                    await message.reply_text(f"✅ تم إرسال رد الإدارة للعميل بنجاح (تذكرة #{tkt['id']}).")
+                except Exception:
+                    await message.reply_text("❌ تعذر إرسال الرد للعميل.")
+                return
+
+        if is_rate_limited(user.id):
+            return
+
         if text.lower() in ["/start", "ستارت", "البدء", "بدء"]:
-            await send_start_reaction(context, update.effective_chat.id, message.message_id)
+            await send_start_reaction(context, chat.id, message.message_id)
 
         if is_maintenance_active() and not is_admin_user(user.id):
             await message.reply_text("🛠️ **السيرفر في حالة صيانة حالياً.**")
@@ -1508,7 +1784,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                 ch_id, ch_title, ch_link = await resolve_channel_from_message(context.bot, message)
                 if not ch_link:
                     await message.reply_text(
-                        "⚠️ **تم التعرف على القناة لكن تعذر جلب رابط الدعوة. تأكد أن البوت مشرف في القناة ولديه صلاحية دعوة المستخدمين أو أرسل رابطها العام.**",
+                        "⚠️ **تم التعرف على القناة لكن تعذر جلب رابط الدعوة. تأكد أن البوت مشرف في القناة.**",
                         reply_markup=cancel_keyboard("adm_channels_menu")
                     )
                     return
@@ -1533,7 +1809,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
             except Exception as e:
                 logger.warning(f"Channel add failed: {e}")
                 await message.reply_text(
-                    "❌ **تعذر التعرف على القناة.**\nأرسل رابط القناة فقط (مثال: `https://t.me/channel`) أو قم بتحويل أي منشور من القناة مباشرة إلى هنا (مع التأكد أن البوت مشرف فيها).",
+                    "❌ **تعذر التعرف على القناة.**\nأرسل رابط القناة فقط أو قم بتحويل أي منشور من القناة مباشرة إلى هنا.",
                     parse_mode="Markdown",
                     reply_markup=cancel_keyboard("adm_channels_menu")
                 )
@@ -1544,9 +1820,6 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                 u["step"] = "phone"
                 u["captcha_answer"] = "passed"
                 save_user(u)
-
-                await process_referral_on_captcha_passed(user.id, context)
-
                 btn = ReplyKeyboardMarkup([[KeyboardButton("مشاركة الرقم للتوثيق", request_contact=True)]], resize_keyboard=True, one_time_keyboard=True)
                 await message.reply_text("✅ **إجابة صحيحة 100%! ابن أصول.**\n\n📱 **الخطوة التالية: يرجى مشاركة رقم هاتفك للتوثيق:**", reply_markup=btn)
             else:
@@ -1556,7 +1829,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
         if step == "user_upload_proof":
             u["step"] = "main"
             save_user(u)
-            await notify_admins(context, f"📸 **إثبات إصابة/فوز نصي من العميل:**\n👤 {user.full_name} (`{user.id}`)\n📝 التفاصيل: {text}")
+            await send_to_channel(context.bot, "entry_channel_id", f"📸 **إثبات إصابة/فوز نصي من العميل:**\n👤 {user.full_name} (`{user.id}`)\n📝 التفاصيل: {text}")
             await message.reply_text("✅ تم إرسال الإثبات النصي للإدارة بنجاح!", reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]]))
             return
 
@@ -1612,11 +1885,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
             save_user(u)
 
             await message.reply_text("✅ تم تقديم طلب الشحن بنجاح وهو قيد المراجعة.", reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]]))
-
             await send_deposit_to_channel(context.bot, dep_id, user, method, amt, text, None)
-
-            kb = InlineKeyboardMarkup([[make_btn("موافقة وتعبئة", style="success", callback_data=f"app_dep_{dep_id}"), make_btn("رفض", style="danger", callback_data=f"rej_dep_{dep_id}")]])
-            await notify_admins(context, f"📥 **طلب شحن جديد (# {dep_id}):**\n👤 {user.full_name} (`{user.id}`)\n💳 الطريقة: {method}\n🔢 الإشعار: `{text}`\n💰 المبلغ: `{amt}` NPS", reply_markup=kb)
             return
 
         if step == "withdraw_step_code":
@@ -1680,7 +1949,6 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                 [make_btn("تعديل البيانات", style="primary", callback_data="btn_withdraw")],
                 [make_btn("إلغاء والعودة", style="danger", callback_data="back_to_main")]
             ])
-
             await message.reply_text(summary_text, parse_mode="Markdown", reply_markup=kb)
             return
 
@@ -1731,46 +1999,44 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
             conn.close()
 
             add_log(user.id, f"تفعيل كود هدية {text}", amt)
-
             await message.reply_text(f"🎉 تم تفعيل الكود بنجاح وإضافة `{amt}` NPS لرصيدك!", reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]]))
-
-            msg_admin = (
-                f"🎟️ **إشعار تفعيل كود هدية جديد:** ✨\n"
-                f"✨ ─────────────────── ✨\n"
-                f"👤 **اللاعب:** {user.full_name}\n"
-                f"🆔 **المعرف:** `{user.id}`\n"
-                f"🎫 **الكود المستخدم:** `{text}`\n"
-                f"💰 **قيمة الكود:** `{amt:,.2f}` NPS\n"
-                f"📉 **الرصيد قبل الكود:** `{bal_before:,.2f}` NPS\n"
-                f"📈 **الرصيد بعد الكود:** `{bal_after:,.2f}` NPS\n"
-                f"✨ ─────────────────── ✨"
-            )
-            await notify_admins(context, msg_admin)
             return
 
         if step == "input_support_msg":
             u["step"] = "main"
             save_user(u)
-            await message.reply_text("✅ تم إرسال رسالتك للدعم الفني.", reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]]))
-
-            kb = InlineKeyboardMarkup([[make_btn("الرد المباشر للعميل", style="success", callback_data=f"adm_rep_supp_{user.id}")]])
-            await notify_admins(context, f"💬 **رسالة دعم جديدة من {user.full_name} (`{user.id}`):**\n\n{text}", reply_markup=kb)
+            await create_support_ticket(context, user, text=text)
+            await message.reply_text(
+                "✅ **تم فتح تذكرة الدعم وإرسال رسالتك لفريق الدعم الفني بنجاح.**",
+                reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]])
+            )
             return
 
         # ----------------------------------------------------
-        # خطوات الأدمن الشاملة
+        # خطوات الأدمن
         # ----------------------------------------------------
         if is_admin_user(user.id):
+            if step.startswith("adm_input_ch_set_"):
+                ch_key = step.replace("adm_input_ch_set_", "")
+                ch_val = text.strip()
+                set_setting(ch_key, ch_val)
+                u["step"] = "main"
+                save_user(u)
+                is_adm_ch = await is_bot_admin_in_channel(context.bot, ch_val)
+                status_str = "✅ والبوت مشرف فيها بنجاح!" if is_adm_ch else "⚠️ تأكد من رفع البوت مشرفاً في القناة/الكروب لإرسال الإشعارات."
+                await message.reply_text(
+                    f"📢 **تم الحفظ بنجاح:** `{ch_val}`\n{status_str}",
+                    parse_mode="Markdown",
+                    reply_markup=InlineKeyboardMarkup([[make_btn("إدارة قنوات البوت", style="primary", callback_data="adm_sec_channels")]])
+                )
+                return
+
             if step.startswith("adm_input_btn_rename_"):
                 b_key = step.replace("adm_input_btn_rename_", "")
                 update_button_cfg(b_key, label=text)
                 u["step"] = "main"
                 save_user(u)
-                await message.reply_text(
-                    f"✅ **تم تحديث اسم الزر بنجاح إلى:** `{text}`",
-                    parse_mode="Markdown",
-                    reply_markup=admin_single_button_edit_keyboard(b_key)
-                )
+                await message.reply_text(f"✅ **تم تحديث اسم الزر بنجاح إلى:** `{text}`", parse_mode="Markdown", reply_markup=admin_single_button_edit_keyboard(b_key))
                 return
 
             if step.startswith("adm_input_btn_emoji_"):
@@ -1783,23 +2049,13 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                             break
                 if not emoji_id and text.isdigit():
                     emoji_id = text
-
                 if not emoji_id:
-                    await message.reply_text(
-                        "❌ **لم يتم العثور على إيموجي بروميوم.**\nأرسل إيموجي تيليجرام المميز مباشرة في الرسالة أو أرسل معرف ID الخاص بالإيموجي بالأرقام:",
-                        parse_mode="Markdown",
-                        reply_markup=cancel_keyboard(f"adm_edit_btn_{b_key}")
-                    )
+                    await message.reply_text("❌ **لم يتم العثور على إيموجي بروميوم.** أرسل الإيموجي مباشرة أو معرفه بالأرقام:", parse_mode="Markdown", reply_markup=cancel_keyboard(f"adm_edit_btn_{b_key}"))
                     return
-
                 update_button_cfg(b_key, custom_emoji_id=emoji_id)
                 u["step"] = "main"
                 save_user(u)
-                await message.reply_text(
-                    f"✅ **تم ربط الإيموجي المميز (`{emoji_id}`) بالزر بنجاح!**",
-                    parse_mode="Markdown",
-                    reply_markup=admin_single_button_edit_keyboard(b_key)
-                )
+                await message.reply_text(f"✅ **تم ربط الإيموجي المميز (`{emoji_id}`) بالزر بنجاح!**", parse_mode="Markdown", reply_markup=admin_single_button_edit_keyboard(b_key))
                 return
 
             if step == "adm_input_welcome_amt":
@@ -1824,21 +2080,6 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                     await message.reply_text("❌ أدخل رقم صحيح بالأرقام.", reply_markup=cancel_keyboard("adm_sec_prices"))
                 return
 
-            if step == "adm_input_tx_channel":
-                ch_val = text.strip()
-                set_setting("tx_channel_id", ch_val)
-                u["step"] = "main"
-                save_user(u)
-
-                is_admin_in_ch = await is_bot_admin_in_channel(context.bot, ch_val)
-                status_str = "✅ والبوت مشرف فيها بنجاح!" if is_admin_in_ch else "⚠️ تذكير: يرجى رفع البوت مشرفاً فيها برتبة إرسال رسائل لتفعيل الإشعارات تلقائياً."
-
-                await message.reply_text(
-                    f"📢 **تم حفظ قناة طلبات الشحن والسحب إلى:** `{ch_val}`\n{status_str}",
-                    reply_markup=InlineKeyboardMarkup([[make_btn("القنوات والإشعارات", style="primary", callback_data="adm_sec_channels")]])
-                )
-                return
-
             if step.startswith("adm_edit_dep_acc_"):
                 m_id = step.replace("adm_edit_dep_acc_", "")
                 conn = get_db()
@@ -1846,7 +2087,6 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                 cursor.execute("UPDATE deposit_methods SET account_details = ? WHERE id = ?", (text, m_id))
                 conn.commit()
                 conn.close()
-
                 u["step"] = "main"
                 save_user(u)
                 await message.reply_text(f"✅ تم تحديث حساب الشحن بنجاح إلى:\n`{text}`", reply_markup=InlineKeyboardMarkup([[make_btn("إدارة حسابات ووسائل الشحن", style="primary", callback_data="adm_dep_methods")]]))
@@ -1861,17 +2101,11 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                         t_user["balance"] = t_user.get("balance", 0.0) + amt
                         save_user(t_user)
                         add_log(tid, "مستحقات إحالة نشطة", amt)
-
                     u["step"] = "main"
                     save_user(u)
-
                     await message.reply_text(f"✅ تم إضافة مستحقات الإحالة قدرها `{amt}` NPS للاعب `{tid}` بنجاح.", reply_markup=InlineKeyboardMarkup([[make_btn("الإحالات النشطة والمستحقات", style="primary", callback_data="adm_active_referrals")]]))
                     try:
-                        await context.bot.send_message(
-                            tid,
-                            f"🎁 **مبارك! تم إضافة مستحقات نظام الإحالات النشطة قدرها `{amt}` NPS إلى رصيدك من قبل الإدارة!**",
-                            parse_mode="Markdown"
-                        )
+                        await context.bot.send_message(tid, f"🎁 **مبارك! تم إضافة مستحقات نظام الإحالات قدرها `{amt}` NPS إلى رصيدك!**", parse_mode="Markdown")
                     except Exception:
                         pass
                 except Exception:
@@ -1886,10 +2120,8 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                 affected = cursor.rowcount
                 conn.commit()
                 conn.close()
-
                 u["step"] = "main"
                 save_user(u)
-
                 if affected > 0:
                     await message.reply_text(f"✅ تم إلغاء الكود `{c_code}` وحذفه بنجاح.", reply_markup=InlineKeyboardMarkup([[make_btn("الأكواد النشطة وإلغاء كود", style="primary", callback_data="adm_active_codes")]]))
                 else:
@@ -1905,12 +2137,11 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                     cursor.execute("INSERT INTO deposit_methods (method_name, account_details) VALUES (?, ?)", (m_name, m_det))
                     conn.commit()
                     conn.close()
-
                     u["step"] = "main"
                     save_user(u)
                     await message.reply_text(f"✅ تم إضافة وسيلة الشحن: `{m_name}` بنجاح!", reply_markup=InlineKeyboardMarkup([[make_btn("إدارة حسابات ووسائل الشحن", style="primary", callback_data="adm_dep_methods")]]))
                 except Exception:
-                    await message.reply_text("❌ صيغة خاطئة. يجب الفصل بـ `|`. مثال: `شام كاش | test`", reply_markup=cancel_keyboard("adm_dep_methods"))
+                    await message.reply_text("❌ صيغة خاطئة. مثال: `شام كاش | test`", reply_markup=cancel_keyboard("adm_dep_methods"))
                 return
 
             if step == "adm_input_add_offer":
@@ -1919,18 +2150,16 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                     off_t = parts[0].strip()
                     off_d = parts[1].strip()
                     off_l = parts[2].strip() if len(parts) > 2 else ""
-
                     conn = get_db()
                     cursor = conn.cursor()
                     cursor.execute("INSERT INTO offers (title, description, link) VALUES (?, ?, ?)", (off_t, off_d, off_l))
                     conn.commit()
                     conn.close()
-
                     u["step"] = "main"
                     save_user(u)
                     await message.reply_text(f"✅ تم إضافة العرض: **{off_t}** بنجاح!", reply_markup=InlineKeyboardMarkup([[make_btn("إدارة العروض الحالية", style="primary", callback_data="adm_offers_menu")]]))
                 except Exception:
-                    await message.reply_text("❌ صيغة خاطئة. الفصل بـ `|`. مثال: `عنوان العرض | وصف العرض | https://t.me/example`", reply_markup=cancel_keyboard("adm_offers_menu"))
+                    await message.reply_text("❌ صيغة خاطئة. مثال: `عنوان العرض | وصف العرض | https://t.me/example`", reply_markup=cancel_keyboard("adm_offers_menu"))
                 return
 
             if step.startswith("adm_input_wheel_prob_"):
@@ -1942,7 +2171,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                     set_setting(prob_key, str(val))
                     u["step"] = "main"
                     save_user(u)
-                    await message.reply_text(f"✅ تم تحديث نسبة الخيار بنجاح إلى: `{val}%`", reply_markup=InlineKeyboardMarkup([[make_btn("تعديل نسب خوارزمية العجلة", style="primary", callback_data="adm_wheel_algo")]]))
+                    await message.reply_text(f"✅ تم تحديث نسبة الخيار بنجاح إلى: `{val}%` (يُطبق فوراً على سيرفر العجلة)", reply_markup=InlineKeyboardMarkup([[make_btn("تعديل نسب خوارزمية العجلة", style="primary", callback_data="adm_wheel_algo")]]))
                 except Exception:
                     await message.reply_text("❌ أدخل نسبة مئوية صحيحة بالأرقام (مثال: 15.5).", reply_markup=cancel_keyboard("adm_wheel_algo"))
                 return
@@ -1969,14 +2198,13 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                     spins_num = int(text)
                     conn = get_db()
                     cursor = conn.cursor()
-                    cursor.execute("UPDATE users SET free_spins = free_spins + ? WHERE is_banned = 0", (spins_num,))
+                    cursor.execute("UPDATE users SET free_spins = COALESCE(free_spins, 0) + ?, updated_at = CURRENT_TIMESTAMP WHERE is_banned = 0", (spins_num,))
                     updated_count = cursor.rowcount
                     conn.commit()
                     conn.close()
-
                     u["step"] = "main"
                     save_user(u)
-                    await message.reply_text(f"🎁 تم منح `{spins_num}` لفة مجانية لجميع اللاعبين ({updated_count} لاعب) بنجاح!", reply_markup=InlineKeyboardMarkup([[make_btn("خوارزمية العجلة والحظ", style="primary", callback_data="adm_sec_wheel")]]))
+                    await message.reply_text(f"🎁 تم منح `{spins_num}` لفة مجانية فعلية لجميع اللاعبين ({updated_count} لاعب) بنجاح!", reply_markup=InlineKeyboardMarkup([[make_btn("خوارزمية العجلة والحظ", style="primary", callback_data="adm_sec_wheel")]]))
                 except Exception:
                     await message.reply_text("❌ أدخل عدداً صحيحاً بالأرقام.", reply_markup=cancel_keyboard("adm_sec_wheel"))
                 return
@@ -1985,17 +2213,23 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                 try:
                     parts = text.split()
                     target_id, spins_num = int(parts[0]), int(parts[1])
-                    t_user = get_user(target_id)
-                    if not t_user:
+                    conn = get_db()
+                    cursor = conn.cursor()
+                    cursor.execute("UPDATE users SET free_spins = COALESCE(free_spins, 0) + ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?", (spins_num, target_id))
+                    updated = cursor.rowcount
+                    conn.commit()
+                    conn.close()
+                    if updated == 0:
                         await message.reply_text("❌ العميل غير موجود.", reply_markup=cancel_keyboard("adm_sec_wheel"))
                         return
-                    t_user["free_spins"] = t_user.get("free_spins", 0) + spins_num
-                    save_user(t_user)
+                    t_user = get_user(target_id)
+                    if t_user:
+                        sync_user_to_neon(t_user)
                     u["step"] = "main"
                     save_user(u)
-                    await message.reply_text(f"🎁 تم منح `{spins_num}` لفة مجانية للاعب `{target_id}` بنجاح!", reply_markup=InlineKeyboardMarkup([[make_btn("خوارزمية العجلة والحظ", style="primary", callback_data="adm_sec_wheel")]]))
+                    await message.reply_text(f"🎁 تم منح `{spins_num}` لفة مجانية فعلية للاعب `{target_id}` بنجاح!", reply_markup=InlineKeyboardMarkup([[make_btn("خوارزمية العجلة والحظ", style="primary", callback_data="adm_sec_wheel")]]))
                     try:
-                        await context.bot.send_message(target_id, f"🎁 **مبارك! تم منحك `{spins_num}` لفة مجانية من قِبل الإدارة!**", parse_mode="Markdown")
+                        await context.bot.send_message(target_id, f"🎁 **مبارك! تم منحك `{spins_num}` لفة مجانية فعلية من قِبل الإدارة! يمكنك تدويرها الآن في عجلة الحظ.**", parse_mode="Markdown")
                     except Exception:
                         pass
                 except Exception:
@@ -2099,13 +2333,12 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                         generated.append(c_code)
                     conn.commit()
                     conn.close()
-
                     u["step"] = "main"
                     save_user(u)
                     codes_str = "\n".join([f"`{c}`" for c in generated])
                     await message.reply_text(f"🎁 **تم إنشاء `{count}` كود بنجاح!**\n💰 القيمة لكل كود: `{amt}` NPS\n🔢 الاستخدامات لكل كود: `{uses}`\n\n📋 **الأكواد:**\n{codes_str}", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[make_btn("الأكواد والهدايا والعروض", style="primary", callback_data="adm_sec_codes")]]))
                 except Exception:
-                    await message.reply_text("❌ صيغة خاطئة. مثال: `5 100 1` (عدد الأكواد القيمة عدد الاستخدامات)", reply_markup=cancel_keyboard("adm_sec_codes"))
+                    await message.reply_text("❌ صيغة خاطئة. مثال: `5 100 1`", reply_markup=cancel_keyboard("adm_sec_codes"))
                 return
 
             if step == "adm_input_make_gift":
@@ -2117,7 +2350,6 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                     cursor.execute("INSERT OR REPLACE INTO gift_codes (code, amount, uses_left) VALUES (?, ?, ?)", (c_code, amt, uses))
                     conn.commit()
                     conn.close()
-
                     u["step"] = "main"
                     save_user(u)
                     await message.reply_text(f"🎫 **تم إنشاء الكود بنجاح!**\n🎫 **الكود:** `{c_code}`\n💰 **القيمة:** `{amt}` NPS\n🔢 **عدد مرات الاستخدام:** `{uses}`", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[make_btn("الأكواد والهدايا والعروض", style="primary", callback_data="adm_sec_codes")]]))
@@ -2132,13 +2364,10 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                     if not t_user:
                         await message.reply_text("❌ العميل غير موجود.", reply_markup=cancel_keyboard("adm_sec_users"))
                         return
-
                     u["step"] = "main"
                     save_user(u)
-
                     ref_str = f"`{t_user.get('referred_by')}`" if t_user.get('referred_by') else "بدون"
                     banned_str = "🔴 محظور" if t_user.get('is_banned') else "🟢 نشط"
-
                     info_txt = (
                         f"🔍 **تفاصيل العميل `# {target_id}`:**\n"
                         f"✨ ─────────────────── ✨\n"
@@ -2199,17 +2428,10 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                 cursor.execute("SELECT user_id FROM users WHERE is_banned = 0")
                 user_ids = [row[0] for row in cursor.fetchall()]
                 conn.close()
-
                 u["step"] = "main"
                 save_user(u)
-
                 asyncio.create_task(run_background_broadcast(context.bot, user.id, user_ids, text=text, photo_file_id=None))
-
-                await message.reply_text(
-                    f"🚀 **بدأت الإذاعة النصية في الخلفية لـ `{len(user_ids)}` مستخدم دون إيقاف عمل البوت!**",
-                    parse_mode="Markdown",
-                    reply_markup=InlineKeyboardMarkup([[make_btn("لوحة الإدارة العليا", style="danger", callback_data="open_admin_panel")]])
-                )
+                await message.reply_text(f"🚀 **بدأت الإذاعة النصية في الخلفية لـ `{len(user_ids)}` مستخدم دون إيقاف عمل البوت!**", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[make_btn("لوحة الإدارة العليا", style="danger", callback_data="open_admin_panel")]]))
                 return
 
             if step == "adm_input_pm_txt":
@@ -2221,7 +2443,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                     save_user(u)
                     await message.reply_text(f"✅ تم إرسال الرسالة الخاصة للعميل `{target_id}` بنجاح.", reply_markup=InlineKeyboardMarkup([[make_btn("الإذاعة والرسائل الجماعية", style="primary", callback_data="adm_sec_broadcast")]]))
                 except Exception:
-                    await message.reply_text("❌ صيغة خاطئة. الفصل بـ `|`. مثال: `7255100997 | أهلاً بك في منصتنا`", reply_markup=cancel_keyboard("adm_sec_broadcast"))
+                    await message.reply_text("❌ صيغة خاطئة. مثال: `7255100997 | أهلاً بك في منصتنا`", reply_markup=cancel_keyboard("adm_sec_broadcast"))
                 return
 
             if step == "adm_input_add_admin":
@@ -2233,7 +2455,6 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                     conn.commit()
                     conn.close()
                     invalidate_admins_cache()
-
                     u["step"] = "main"
                     save_user(u)
                     await message.reply_text(f"👮 تم إعطاء صلاحيات الأدمن للمستخدم `{new_adm}` بنجاح.", reply_markup=InlineKeyboardMarkup([[make_btn("الإحصائيات والأدمنية", style="primary", callback_data="adm_sec_system")]]))
@@ -2250,7 +2471,6 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                     conn.commit()
                     conn.close()
                     invalidate_admins_cache()
-
                     u["step"] = "main"
                     save_user(u)
                     await message.reply_text(f"❌ تم سحب صلاحيات الأدمن من المستخدم `{del_adm}`.", reply_markup=InlineKeyboardMarkup([[make_btn("الإحصائيات والأدمنية", style="primary", callback_data="adm_sec_system")]]))
@@ -2261,10 +2481,10 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
             if step.startswith("adm_input_rep_supp_"):
                 target_id = int(step.replace("adm_input_rep_supp_", ""))
                 try:
-                    await context.bot.send_message(chat_id=target_id, text=f"💬 **رد الدعم الفني:**\n\n{text}", parse_mode="Markdown")
+                    await context.bot.send_message(chat_id=target_id, text=f"💬 **رد من الإدارة:**\n\n{text}", parse_mode="Markdown")
                     u["step"] = "main"
                     save_user(u)
-                    await message.reply_text(f"✅ تم إرسال الرد للعميل `{target_id}` بنجاح.", reply_markup=InlineKeyboardMarkup([[make_btn("لوحة الإدارة العليا", style="danger", callback_data="open_admin_panel")]]))
+                    await message.reply_text(f"✅ تم إرسال رد الإدارة للعميل `{target_id}` بنجاح.")
                 except Exception:
                     await message.reply_text("❌ تعذر إرسال الرد للعميل.", reply_markup=cancel_keyboard("open_admin_panel"))
                 return
@@ -2273,7 +2493,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
         logger.error(f"Error handling text messages: {e}")
 
 # ----------------------------------------------------
-# 15. معالجة الضغط على الأزرار (Callback Query Handler)
+# 17. معالجة الضغط على الأزرار (Callback Query Handler)
 # ----------------------------------------------------
 async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -2303,7 +2523,6 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             bal = u.get("balance", 0.0)
             spins = u.get("free_spins", 0)
             maint_msg = "\n🛠️ **ملاحظة:** البوت في وضع الصيانة حالياً." if is_maintenance_active() else ""
-
             text = (
                 f"👑 **مرحباً بك في منصة الألعاب Golden Games 2026** 🎰{maint_msg}\n"
                 f"✨ ─────────────────── ✨\n"
@@ -2328,94 +2547,121 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             return
 
         # ----------------------------------------------------
-        # أقسام لوحة الإدارة العليا المحدثة (كل قسم بزر واحد مخصص)
+        # أقسام لوحة الإدارة العليا
         # ----------------------------------------------------
         if data == "open_admin_panel" and is_admin_user(user.id):
             u["step"] = "main"
             save_user(u)
-            await query.edit_message_text(
-                "🛑 **لوحة الإدارة العليا والتحكم الشامل:**\nاختر القسم المراد إدارته من الأزرار أدناه:",
-                parse_mode="Markdown",
-                reply_markup=admin_panel_keyboard()
-            )
+            await query.edit_message_text("🛑 **لوحة الإدارة العليا والتحكم الشامل:**\nاختر القسم المراد إدارته:", parse_mode="Markdown", reply_markup=admin_panel_keyboard())
             return
 
         if data == "adm_sec_prices" and is_admin_user(user.id):
             u["step"] = "main"
             save_user(u)
-            await query.edit_message_text(
-                "💰 **قسم الأسعار والحدود والبونصات:**\nتحكم في البونص الترحيبي الصارم، مكافآت الإحالة، نسب الشحن والسحب، والحدود الدنيا:",
-                parse_mode="Markdown",
-                reply_markup=admin_sec_prices_keyboard()
-            )
+            await query.edit_message_text("💰 **قسم الأسعار والحدود والبونصات:**", parse_mode="Markdown", reply_markup=admin_sec_prices_keyboard())
             return
 
         if data == "adm_sec_wheel" and is_admin_user(user.id):
             u["step"] = "main"
             save_user(u)
-            await query.edit_message_text(
-                "🎡 **قسم خوارزمية العجلة والحظ:**\nإدارة نسب الفوز في عجلة الحظ، حظ اللاعبين المخصص، ومنح اللفات المجانية:",
-                parse_mode="Markdown",
-                reply_markup=admin_sec_wheel_keyboard()
-            )
+            await query.edit_message_text("🎡 **قسم خوارزمية العجلة والحظ:**", parse_mode="Markdown", reply_markup=admin_sec_wheel_keyboard())
             return
 
         if data == "adm_sec_finance" and is_admin_user(user.id):
             u["step"] = "main"
             save_user(u)
-            await query.edit_message_text(
-                "💳 **قسم الشحن والسحب والطلبات:**\nمراجعة طلبات الشحن والسحب المعلقة وإدارة وسائل الدفع:",
-                parse_mode="Markdown",
-                reply_markup=admin_sec_finance_keyboard()
-            )
+            await query.edit_message_text("💳 **قسم الشحن والسحب والطلبات:**", parse_mode="Markdown", reply_markup=admin_sec_finance_keyboard())
             return
 
         if data == "adm_sec_users" and is_admin_user(user.id):
             u["step"] = "main"
             save_user(u)
-            await query.edit_message_text(
-                "👥 **قسم إدارة اللاعبين والأرصدة:**\nإضافة أو خصم الرصيد، كشف بيانات اللاعبين، الحظر، والإحالات النشطة:",
-                parse_mode="Markdown",
-                reply_markup=admin_sec_users_keyboard()
-            )
+            await query.edit_message_text("👥 **قسم إدارة اللاعبين والأرصدة:**", parse_mode="Markdown", reply_markup=admin_sec_users_keyboard())
             return
 
         if data == "adm_sec_codes" and is_admin_user(user.id):
             u["step"] = "main"
             save_user(u)
-            await query.edit_message_text(
-                "🎟️ **قسم الأكواد والهدايا والعروض:**\nتوليد أكواد الهدايا، إلغاء الأكواد والتقييدات، وإدارة العروض:",
-                parse_mode="Markdown",
-                reply_markup=admin_sec_codes_keyboard()
-            )
+            await query.edit_message_text("🎟️ **قسم الأكواد والهدايا والعروض:**", parse_mode="Markdown", reply_markup=admin_sec_codes_keyboard())
             return
 
         if data == "adm_sec_channels" and is_admin_user(user.id):
             u["step"] = "main"
             save_user(u)
             await query.edit_message_text(
-                "📢 **قسم القنوات والإشعارات:**\nإدارة قنوات الاشتراك الإجباري وتحديد قناة إشعارات الشحن والسحب:",
+                "📢 **إدارة قنوات البوت والإشعارات المخصصة:**\nكل قناة يصل إليها إشعارها المخصص فقط دون وصول الإشعارات للبوت:",
                 parse_mode="Markdown",
                 reply_markup=admin_sec_channels_keyboard()
             )
             return
 
+        # أزرار ضبط قنوات الإشعارات المخصصة
+        ch_map = {
+            "adm_set_ch_entry": ("entry_channel_id", "قناة إشعارات الدخول"),
+            "adm_set_ch_ref": ("ref_channel_id", "قناة إشعارات الإحالات"),
+            "adm_set_ch_tx": ("tx_channel_id", "قناة طلبات الشحن"),
+            "adm_set_ch_withdraw": ("withdraw_channel_id", "قناة طلبات السحب"),
+            "adm_set_ch_bonus": ("bonus_channel_id", "قناة إشعارات البونص الترحيبي"),
+            "adm_set_ch_support": ("support_group_id", "كروب رسائل الدعم الفني (نظام التذاكر)"),
+        }
+        if data in ch_map and is_admin_user(user.id):
+            s_key, s_label = ch_map[data]
+            u["step"] = f"adm_input_ch_set_{s_key}"
+            save_user(u)
+            await query.edit_message_text(
+                f"✍️ **أرسل معرّف أو ID {s_label} (مثال: `@my_channel` أو `-100123456789`):**\n"
+                f"⚠️ تأكد من رفع البوت مشرفاً فيها.",
+                parse_mode="Markdown",
+                reply_markup=cancel_keyboard("adm_sec_channels")
+            )
+            return
+
+        # أزرار تذاكر الدعم في الكروب (رد / إغلاق)
+        if data.startswith("tkt_reply_") and is_admin_user(user.id):
+            parts = data.split("_")
+            tkt_id, target_uid = int(parts[2]), int(parts[3])
+            u["step"] = f"adm_input_rep_supp_{target_uid}"
+            save_user(u)
+            await context.bot.send_message(
+                chat_id=user.id,
+                text=f"✍️ **أدخل الرد النصي أو الصورة لتذكرة #{tkt_id} (سيصل للعميل بعنوان «رد من الإدارة»):**",
+                parse_mode="Markdown",
+                reply_markup=cancel_keyboard("open_admin_panel")
+            )
+            return
+
+        if data.startswith("tkt_close_") and is_admin_user(user.id):
+            parts = data.split("_")
+            tkt_id, target_uid = int(parts[2]), int(parts[3])
+            conn = get_db()
+            cursor = conn.cursor()
+            cursor.execute("UPDATE support_tickets SET status = 'closed' WHERE id = ?", (tkt_id,))
+            conn.commit()
+            conn.close()
+            try:
+                await query.edit_message_text(f"🔒 **تم إغلاق التذكرة (# {tkt_id}) بنجاح من قبل الإدارة.**", parse_mode="Markdown")
+            except Exception:
+                pass
+            try:
+                await context.bot.send_message(chat_id=target_uid, text=f"🔒 **تم إغلاق تذكرة الدعم الفني (# {tkt_id}) من قبل الإدارة.**", parse_mode="Markdown")
+            except Exception:
+                pass
+            return
+
+        if data == "adm_neon_status" and is_admin_user(user.id):
+            msg = "Neon.tech متصل ويعمل على مزامنة أرصدة وعدد اللاعبين!" if USE_NEON else "Neon.tech غير مفعل. أضف متغير البيئة DATABASE_URL في Render لتفعيله."
+            await query.answer(msg, show_alert=True)
+            return
+
         if data == "adm_sec_broadcast" and is_admin_user(user.id):
             u["step"] = "main"
             save_user(u)
-            await query.edit_message_text(
-                "📣 **قسم الإذاعة والرسائل الجماعية:**\nإرسال إذاعة نصية أو مصورة بالخلفية دون توقف عمل البوت أو إرسال رسالة خاصة:",
-                parse_mode="Markdown",
-                reply_markup=admin_sec_broadcast_keyboard()
-            )
+            await query.edit_message_text("📣 **قسم الإذاعة والرسائل الجماعية:**", parse_mode="Markdown", reply_markup=admin_sec_broadcast_keyboard())
             return
 
         if data == "adm_bc_status" and is_admin_user(user.id):
             if BROADCAST_STATE["running"]:
-                await query.answer(
-                    f"جاري الإرسال: {BROADCAST_STATE['sent']} / {BROADCAST_STATE['total']}",
-                    show_alert=True
-                )
+                await query.answer(f"جاري الإرسال: {BROADCAST_STATE['sent']} / {BROADCAST_STATE['total']}", show_alert=True)
             else:
                 await query.answer("لا توجد إذاعة نشطة حالياً.", show_alert=True)
             return
@@ -2423,21 +2669,13 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         if data == "adm_sec_system" and is_admin_user(user.id):
             u["step"] = "main"
             save_user(u)
-            await query.edit_message_text(
-                "📊 **قسم الإحصائيات والأدمنية:**\nعرض إحصائيات المنصة الشاملة وإدارة صلاحيات المشرفين:",
-                parse_mode="Markdown",
-                reply_markup=admin_sec_system_keyboard()
-            )
+            await query.edit_message_text("📊 **قسم الإحصائيات والأدمنية:**", parse_mode="Markdown", reply_markup=admin_sec_system_keyboard())
             return
 
         if data == "adm_sec_buttons" and is_admin_user(user.id):
             u["step"] = "main"
             save_user(u)
-            await query.edit_message_text(
-                "🎨 **تخصيص أسماء وألوان وإيموجي الأزرار:**\nاختر أي زر لتعديل اسمه، لونه، أو إضافة إيموجي بروميوم مميز له:",
-                parse_mode="Markdown",
-                reply_markup=admin_sec_buttons_keyboard()
-            )
+            await query.edit_message_text("🎨 **تخصيص أسماء وألوان وإيموجي الأزرار:**", parse_mode="Markdown", reply_markup=admin_sec_buttons_keyboard())
             return
 
         if data.startswith("adm_edit_btn_") and is_admin_user(user.id):
@@ -2445,10 +2683,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             cfg = get_button_cfg(b_key)
             emoji_disp = cfg["custom_emoji_id"] if cfg["custom_emoji_id"] else "لا يوجد"
             await query.edit_message_text(
-                f"🎛️ **تخصيص الزر:** `{cfg['label']}`\n"
-                f"🎨 **اللون الحالي:** `{cfg['style']}`\n"
-                f"✨ **معرف الإيموجي البروميوم:** `{emoji_disp}`\n\n"
-                f"اختر الإجراء المطلوب:",
+                f"🎛️ **تخصيص الزر:** `{cfg['label']}`\n🎨 **اللون:** `{cfg['style']}`\n✨ **الإيموجي:** `{emoji_disp}`",
                 parse_mode="Markdown",
                 reply_markup=admin_single_button_edit_keyboard(b_key)
             )
@@ -2458,43 +2693,27 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             b_key = data.replace("adm_btn_rename_", "")
             u["step"] = f"adm_input_btn_rename_{b_key}"
             save_user(u)
-            await query.edit_message_text(
-                "✍️ **أرسل الاسم الجديد للزر:**",
-                parse_mode="Markdown",
-                reply_markup=cancel_keyboard(f"adm_edit_btn_{b_key}")
-            )
+            await query.edit_message_text("✍️ **أرسل الاسم الجديد للزر:**", parse_mode="Markdown", reply_markup=cancel_keyboard(f"adm_edit_btn_{b_key}"))
             return
 
         if data.startswith("adm_btn_emoji_") and is_admin_user(user.id):
             b_key = data.replace("adm_btn_emoji_", "")
             u["step"] = f"adm_input_btn_emoji_{b_key}"
             save_user(u)
-            await query.edit_message_text(
-                "✨ **أرسل الإيموجي المميز (Telegram Premium Emoji) مباشرة أو أرسل رقم ID الخاص به:**",
-                parse_mode="Markdown",
-                reply_markup=cancel_keyboard(f"adm_edit_btn_{b_key}")
-            )
+            await query.edit_message_text("✨ **أرسل الإيموجي المميز مباشرة أو رقم ID الخاص به:**", parse_mode="Markdown", reply_markup=cancel_keyboard(f"adm_edit_btn_{b_key}"))
             return
 
         if data.startswith("adm_btn_clremoji_") and is_admin_user(user.id):
             b_key = data.replace("adm_btn_clremoji_", "")
             update_button_cfg(b_key, custom_emoji_id="")
-            await query.edit_message_text(
-                "✅ **تم حذف الإيموجي المخصص من الزر.**",
-                parse_mode="Markdown",
-                reply_markup=admin_single_button_edit_keyboard(b_key)
-            )
+            await query.edit_message_text("✅ **تم حذف الإيموجي المخصص من الزر.**", parse_mode="Markdown", reply_markup=admin_single_button_edit_keyboard(b_key))
             return
 
         if data.startswith("adm_btn_style_") and is_admin_user(user.id):
             rest = data.replace("adm_btn_style_", "")
             b_key, new_style = rest.rsplit("_", 1)
             update_button_cfg(b_key, style=new_style)
-            await query.edit_message_text(
-                f"✅ **تم تغيير لون الزر إلى `{new_style}` بنجاح!**",
-                parse_mode="Markdown",
-                reply_markup=admin_single_button_edit_keyboard(b_key)
-            )
+            await query.edit_message_text(f"✅ **تم تغيير لون الزر إلى `{new_style}` بنجاح!**", parse_mode="Markdown", reply_markup=admin_single_button_edit_keyboard(b_key))
             return
 
         if data == "adm_wheel_algo" and is_admin_user(user.id):
@@ -2504,18 +2723,9 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         if data.startswith("adm_set_wheel_prob_") and is_admin_user(user.id):
             prob_key = data.replace("adm_set_wheel_prob_", "")
             names_map = {
-                "luck": "حظ أوفر",
-                "try_again": "حاول مرة أخرى",
-                "5": "5 NPS",
-                "10": "10 NPS",
-                "15": "15 NPS",
-                "25": "25 NPS",
-                "50": "50 NPS",
-                "100": "100 NPS",
-                "250": "250 NPS",
-                "dep_bonus_20": "بونص 20%",
-                "500": "500 NPS",
-                "1000": "1000 NPS"
+                "luck": "حظ أوفر", "try_again": "حاول مرة أخرى", "5": "5 NPS", "10": "10 NPS",
+                "15": "15 NPS", "25": "25 NPS", "50": "50 NPS", "100": "100 NPS",
+                "250": "250 NPS", "dep_bonus_20": "بونص 20%", "500": "500 NPS", "1000": "1000 NPS"
             }
             label = names_map.get(prob_key, prob_key)
             u["step"] = f"adm_input_wheel_prob_{prob_key}"
@@ -2525,16 +2735,14 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
         if data == "adm_toggle_maint" and is_admin_user(user.id):
             curr = get_setting("maintenance_mode", "1")
-            new_val = "0" if curr == "1" else "1"
-            set_setting("maintenance_mode", new_val)
+            set_setting("maintenance_mode", "0" if curr == "1" else "1")
             await query.edit_message_text("🛑 **تم تحديث وضع الصيانة بنجاح!**", parse_mode="Markdown", reply_markup=admin_panel_keyboard())
             return
 
         if data == "adm_toggle_welcome" and is_admin_user(user.id):
             curr = get_setting("welcome_bonus_enabled", "1")
-            new_val = "0" if curr == "1" else "1"
-            set_setting("welcome_bonus_enabled", new_val)
-            await query.edit_message_text("🛑 **تم تحديث حالة البونص الترحيبي الصارم!**", parse_mode="Markdown", reply_markup=admin_sec_prices_keyboard())
+            set_setting("welcome_bonus_enabled", "0" if curr == "1" else "1")
+            await query.edit_message_text("🛑 **تم تحديث حالة البونص الترحيبي!**", parse_mode="Markdown", reply_markup=admin_sec_prices_keyboard())
             return
 
         if data == "adm_set_welcome_amt" and is_admin_user(user.id):
@@ -2545,8 +2753,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
         if data == "adm_toggle_ref_bonus" and is_admin_user(user.id):
             curr = get_setting("referral_reward_enabled", "0")
-            new_val = "0" if curr == "1" else "1"
-            set_setting("referral_reward_enabled", new_val)
+            set_setting("referral_reward_enabled", "0" if curr == "1" else "1")
             await query.edit_message_text("🛑 **تم تحديث حالة مكافأة الإحالة!**", parse_mode="Markdown", reply_markup=admin_sec_prices_keyboard())
             return
 
@@ -2558,15 +2765,8 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
         if data == "adm_toggle_ref_spin" and is_admin_user(user.id):
             curr = get_setting("referral_spin_enabled", "1")
-            new_val = "0" if curr == "1" else "1"
-            set_setting("referral_spin_enabled", new_val)
-            await query.edit_message_text("🛑 **تم تحديث حالة لفة الإحالة المجانية!**", parse_mode="Markdown", reply_markup=admin_sec_prices_keyboard())
-            return
-
-        if data == "adm_set_tx_channel" and is_admin_user(user.id):
-            u["step"] = "adm_input_tx_channel"
-            save_user(u)
-            await query.edit_message_text("✍️ **أدخل معرّف أو ID قناة طلبات الشحن والسحب (مثال: `@my_tx_channel` أو `-100123456789`):**", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_sec_channels"))
+            set_setting("referral_spin_enabled", "0" if curr == "1" else "1")
+            await query.edit_message_text("🛑 **تم تحديث حالة لفة الإحالة المجانية (فوري عند الانضمام)!**", parse_mode="Markdown", reply_markup=admin_sec_prices_keyboard())
             return
 
         if data == "btn_offers":
@@ -2575,7 +2775,6 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             cursor.execute("SELECT * FROM offers")
             offers = [dict(row) for row in cursor.fetchall()]
             conn.close()
-
             if not offers:
                 await query.edit_message_text("🔴 **لا توجد عروض ترويجية متاحة حالياً.**", reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]]))
             else:
@@ -2595,27 +2794,15 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             cursor.execute("SELECT * FROM deposit_methods")
             methods = [dict(row) for row in cursor.fetchall()]
             conn.close()
-
             min_dep = float(get_setting("min_deposit", "50"))
             dep_bonus_pct = float(get_setting("deposit_bonus_percent", "0"))
-
             if not methods:
-                await query.edit_message_text("⚠️ **لا توجد وسائل شحن متاحة حالياً. يرجى التواصل مع الدعم الفني.**", reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]]))
+                await query.edit_message_text("⚠️ **لا توجد وسائل شحن متاحة حالياً.**", reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]]))
                 return
-
-            kb = []
-            for m in methods:
-                kb.append([make_btn(m['method_name'], style="success", callback_data=f"dep_meth_{m['id']}")])
+            kb = [[make_btn(m['method_name'], style="success", callback_data=f"dep_meth_{m['id']}")] for m in methods]
             kb.append([make_btn("القائمة الرئيسية", style="danger", callback_data="back_to_main")])
-
             bonus_txt = f"\n🎁 **بونص شحن إضافي حالي:** `{dep_bonus_pct}%`" if dep_bonus_pct > 0 else ""
-            text = (
-                f"🚨 **قسم شحن الحساب ⚡**\n"
-                f"✨ ─────────────────── ✨\n"
-                f"💰 **حد الشحن الأدنى:** `{min_dep}` NPS{bonus_txt}\n\n"
-                f"👇 **اختر وسيلة الشحن المناسبة لك:**"
-            )
-            await query.edit_message_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
+            await query.edit_message_text(f"🚨 **قسم شحن الحساب ⚡**\n💰 **حد الشحن الأدنى:** `{min_dep}` NPS{bonus_txt}\n\n👇 **اختر وسيلة الشحن:**", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
             return
 
         if data.startswith("dep_meth_"):
@@ -2625,62 +2812,32 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             cursor.execute("SELECT * FROM deposit_methods WHERE id = ?", (m_id,))
             method = cursor.fetchone()
             conn.close()
-
             if not method:
                 await query.edit_message_text("❌ وسيلة الشحن غير متوفرة.", reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]]))
                 return
-
             context.user_data["dep_method"] = method["method_name"]
             context.user_data["dep_acc_details"] = method["account_details"]
-
             u["step"] = "deposit_step_amount"
             save_user(u)
-
             min_dep = float(get_setting("min_deposit", "50"))
-            text = (
-                f"💳 **وسيلة الشحن المختارة:** {method['method_name']}\n"
-                f"📌 **رقم/حساب التحويل:**\n`{method['account_details']}`\n\n"
-                f"✍️ **أدخل المبلغ المراد شحنه (NPS):**\n"
-                f"⚠️ **الحد الأدنى للشحن:** `{min_dep}` NPS"
-            )
-            await query.edit_message_text(text, parse_mode="Markdown", reply_markup=cancel_keyboard("btn_deposit"))
+            await query.edit_message_text(f"💳 **وسيلة الشحن:** {method['method_name']}\n📌 **الحساب:**\n`{method['account_details']}`\n\n✍️ **أدخل المبلغ المراد شحنه (الحد الأدنى `{min_dep}` NPS):**", parse_mode="Markdown", reply_markup=cancel_keyboard("btn_deposit"))
             return
 
         if data == "btn_withdraw":
             min_w = float(get_setting("min_withdraw", "1500"))
             comm_pct = float(get_setting("withdraw_commission_percent", "0"))
             bal = u.get("balance", 0.0)
-
             conn = get_db()
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM deposit_methods")
             methods = [dict(row) for row in cursor.fetchall()]
             conn.close()
-
             if bal < min_w:
-                await query.edit_message_text(
-                    f"❌ **رصيدك غير كافٍ للسحب!**\n\n"
-                    f"💰 **رصيدك الحالي:** `{bal:,.2f}` NPS\n"
-                    f"⚠️ **الحد الأدنى للسحب:** `{min_w}` NPS",
-                    parse_mode="Markdown",
-                    reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]])
-                )
+                await query.edit_message_text(f"❌ **رصيدك غير كافٍ للسحب!**\n💰 رصيدك: `{bal:,.2f}` NPS\n⚠️ الحد الأدنى: `{min_w}` NPS", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]]))
                 return
-
-            kb = []
-            for m in methods:
-                kb.append([make_btn(m['method_name'], style="primary", callback_data=f"w_meth_{m['id']}")])
+            kb = [[make_btn(m['method_name'], style="primary", callback_data=f"w_meth_{m['id']}")] for m in methods]
             kb.append([make_btn("القائمة الرئيسية", style="danger", callback_data="back_to_main")])
-
-            text = (
-                f"🥊 **قسم سحب الأرباح 🪙**\n"
-                f"✨ ─────────────────── ✨\n"
-                f"💰 **رصيدك القابل للسحب:** `{bal:,.2f}` NPS\n"
-                f"⚠️ **الحد الأدنى للسحب:** `{min_w}` NPS\n"
-                f"➖ **عمولة السحب:** `{comm_pct}%`\n\n"
-                f"👇 **اختر وسيلة تحويل الأرباح:**"
-            )
-            await query.edit_message_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
+            await query.edit_message_text(f"🥊 **قسم سحب الأرباح 🪙**\n💰 رصيدك: `{bal:,.2f}` NPS\n⚠️ الحد الأدنى: `{min_w}` NPS\n➖ العمولة: `{comm_pct}%`\n\n👇 **اختر وسيلة التحويل:**", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
             return
 
         if data.startswith("w_meth_"):
@@ -2690,20 +2847,13 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             cursor.execute("SELECT * FROM deposit_methods WHERE id = ?", (m_id,))
             method = cursor.fetchone()
             conn.close()
-
             if not method:
                 await query.edit_message_text("❌ وسيلة السحب غير متوفرة.", reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]]))
                 return
-
             context.user_data["withdraw_method"] = method["method_name"]
             u["step"] = "withdraw_step_code"
             save_user(u)
-
-            text = (
-                f"💳 **طريقة السحب المختارة:** {method['method_name']}\n\n"
-                f"✍️ **أدخل رقم المحفظة / الحساب الخاص بك للتحويل:**"
-            )
-            await query.edit_message_text(text, parse_mode="Markdown", reply_markup=cancel_keyboard("btn_withdraw"))
+            await query.edit_message_text(f"💳 **طريقة السحب:** {method['method_name']}\n\n✍️ **أدخل رقم المحفظة / الحساب للتحويل:**", parse_mode="Markdown", reply_markup=cancel_keyboard("btn_withdraw"))
             return
 
         if data == "confirm_withdraw":
@@ -2712,15 +2862,12 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             comm_fee = context.user_data.get("withdraw_fee", 0.0)
             method = context.user_data.get("withdraw_method", "غير محدد")
             acc_code = context.user_data.get("withdraw_code", "غير محدد")
-
             bal = u.get("balance", 0.0)
             if amt <= 0 or amt > bal:
                 await query.edit_message_text("❌ **رصيدك الحالي لا يكفي لإتمام الطلب.**", reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]]))
                 return
-
             u["balance"] = bal - amt
             save_user(u)
-
             conn = get_db()
             cursor = conn.cursor()
             cursor.execute("""
@@ -2730,29 +2877,13 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             w_id = cursor.lastrowid
             conn.commit()
             conn.close()
-
             add_log(user.id, f"طلب سحب أرباح #{w_id}", -amt)
-
             await query.edit_message_text(
-                f"✅ **تم تقديم طلب السحب (# {w_id}) بنجاح!**\n\n"
-                f"💰 **المبلغ المخصوم تلقائياً:** `{amt:,.2f}` NPS\n"
-                f"💵 **الصافي المستلم عند الموافقة:** `{net_amt:,.2f}` NPS\n"
-                f"⏳ الطلب قيد المراجعة والمعالجة من قبل الإدارة.",
+                f"✅ **تم تقديم طلب السحب (# {w_id}) بنجاح!**\n💰 المبلغ: `{amt:,.2f}` NPS\n💵 الصافي: `{net_amt:,.2f}` NPS",
                 parse_mode="Markdown",
                 reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]])
             )
-
             await send_withdraw_to_channel(context.bot, w_id, user, method, acc_code, amt, net_amt)
-
-            kb = InlineKeyboardMarkup([[make_btn("موافقة ودفع", style="success", callback_data=f"app_w_{w_id}"), make_btn("رفض وإعادة الرصيد", style="danger", callback_data=f"rej_w_{w_id}")]])
-            w_text = (
-                f"💸 **طلب سحب جديد (# {w_id}):**\n"
-                f"👤 {user.full_name} (`{user.id}`)\n"
-                f"💳 الطريقة: {method}\n"
-                f"🔢 الحساب: `{acc_code}`\n"
-                f"💰 المبلغ: `{amt:,.2f}` NPS (الصافي: `{net_amt:,.2f}` NPS)"
-            )
-            await notify_admins(context, w_text, reply_markup=kb)
             return
 
         if data == "btn_account":
@@ -2763,20 +2894,16 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             refs = u.get("referrals_count", 0)
             active_refs = u.get("active_referrals_count", 0)
             ver = "🟢 موثق" if u.get("is_verified") else "🔴 غير موثق"
-
             text = (
                 f"📌 **الملف الشخصي للعميل 📊**\n"
-                f"✨ ─────────────────── ✨\n"
                 f"👤 **الاسم:** {u.get('full_name', 'لاعب')}\n"
                 f"🆔 **المعرف:** `{user.id}`\n"
-                f"💰 **الرصيد الحالي:** `{bal:,.2f}` NPS\n"
-                f"🛡️ **حالة التوثيق:** {ver}\n"
+                f"💰 **الرصيد:** `{bal:,.2f}` NPS\n"
+                f"🛡️ **التوثيق:** {ver}\n"
                 f"🎡 **اللفات المجانية:** `{spins}` لفة\n"
                 f"🎯 **حظك الإضافي:** `+{u.get('custom_boost', 0.0)}%`\n"
-                f"🎮 **الألعاب الملعوبة:** `{games}`\n"
-                f"💸 **إجمالي الإنفاق:** `{spent:,.2f}` NPS\n"
-                f"👥 **عدد الإحالات:** `{refs}` (النشطة: `{active_refs}`)\n"
-                f"✨ ─────────────────── ✨"
+                f"🎮 **الألعاب:** `{games}` | 💸 **الإنفاق:** `{spent:,.2f}` NPS\n"
+                f"👥 **الإحالات:** `{refs}` (النشطة: `{active_refs}`)"
             )
             await query.edit_message_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]]))
             return
@@ -2790,62 +2917,22 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 conn.commit()
                 conn.close()
                 u["referral_code"] = new_code
-
             ref_code = u.get("referral_code")
-            if not ref_code:
-                conn = get_db()
-                cursor = conn.cursor()
-                ref_code = generate_unique_ref_code(cursor)
-                cursor.execute("UPDATE users SET referral_code = ? WHERE user_id = ?", (ref_code, user.id))
-                conn.commit()
-                conn.close()
-                u["referral_code"] = ref_code
-
             bot_me = await context.bot.get_me()
             ref_link = f"https://t.me/{bot_me.username}?start={ref_code}"
             refs = u.get("referrals_count", 0)
             active_refs = u.get("active_referrals_count", 0)
-            pending_refs = max(0, refs - active_refs)
-
-            if active_refs >= 25:
-                tier_name = "👑 شريك ذهبي VIP"
-            elif active_refs >= 10:
-                tier_name = "💎 سفير متقدم"
-            elif active_refs >= 3:
-                tier_name = "⚡ مبادر نشط"
-            else:
-                tier_name = "🌱 مبتدئ"
-
-            ref_reward_enabled = get_setting("referral_reward_enabled", "0") == "1"
-            ref_reward_amt = float(get_setting("referral_reward", "50")) if ref_reward_enabled else 0.0
             ref_spin_enabled = get_setting("referral_spin_enabled", "1") == "1"
-
-            rew_str = []
-            if ref_spin_enabled:
-                rew_str.append("🎡 1 لفة مجانية")
-            if ref_reward_amt > 0:
-                rew_str.append(f"💰 `{ref_reward_amt:,.2f}` NPS")
-
-            rewards_desc = " + ".join(rew_str) if rew_str else "مكافآت الإحالة النشطة"
-
+            rew_desc = "🎡 1 لفة مجانية فعلية فور انضمام صديقك للبوت!" if ref_spin_enabled else "مكافآت الإحالة النشطة"
             text = (
-                f"🎯 **نظام الإحالة المتطور ودعوة الأصدقاء 🚀**\n"
-                f"✨ ─────────────────── ✨\n"
-                f"🏅 **رتبتك الحالية:** {tier_name}\n"
-                f"🔐 **كود دعوتك الخاص:** `{ref_code}`\n"
-                f"🔗 **رابط الإحالة الخاص بك:**\n`{ref_link}`\n\n"
-                f"📌 **آلية الإحالة النشطة:**\n"
-                f"• لا تُعتبر الإحالة نشطة بمجرد الانضمام.\n"
-                f"• تصبح الإحالة **نشطة** وتُمنح مكافأتها بعد إتمام الصديق **أول عملية شحن ناجحة** عبر أي وسيلة شحن.\n\n"
-                f"🎁 **مكافأة كل إحالة نشطة:**\n{rewards_desc}\n\n"
-                f"📊 **إحصائيات إحالاتك:**\n"
-                f"👥 إجمالي المدعوين: `{refs}`\n"
-                f"🟢 الإحالات النشطة (بعد أول شحن): `{active_refs}`\n"
-                f"⏳ بانتظار أول شحن: `{pending_refs}`\n"
-                f"✨ ─────────────────── ✨"
+                f"🎯 **نظام الإحالة ودعوة الأصدقاء 🚀**\n"
+                f"🔐 **كود دعوتك:** `{ref_code}`\n"
+                f"🔗 **رابط الإحالة:**\n`{ref_link}`\n\n"
+                f"🎁 **المكافأة:** {rew_desc}\n"
+                f"👥 **إجمالي الإحالات:** `{refs}` | 🟢 **النشطة:** `{active_refs}`"
             )
             kb = InlineKeyboardMarkup([
-                [make_btn("مشاركة الرابط المميز", style="success", url=f"https://t.me/share/url?url={ref_link}&text=انضم%20إلى%20بوت%20Golden%20Games%20واحصل%20على%20مكافآت%20مذهلة!")],
+                [make_btn("مشاركة الرابط المميز", style="success", url=f"https://t.me/share/url?url={ref_link}&text=انضم%20إلى%20Golden%20Games!")],
                 [make_btn("توليد رابط إحالة جديد", style="primary", callback_data="regen_ref_code")],
                 [make_btn("القائمة الرئيسية", style="danger", callback_data="back_to_main")]
             ])
@@ -2855,33 +2942,21 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         if data == "btn_send_proof":
             u["step"] = "user_upload_proof"
             save_user(u)
-            text = (
-                f"🏮 **إرسال إثبات الفوز أو الإصابة 🏆**\n\n"
-                f"✍️ **أرسل الآن صورة الإثبات أو النص الذي يثبت فوزك لتقوم الإدارة بمراجعته ونشره:**"
-            )
-            await query.edit_message_text(text, parse_mode="Markdown", reply_markup=cancel_keyboard("back_to_main"))
+            await query.edit_message_text("🏮 **أرسل الآن صورة الإثبات أو النص:**", parse_mode="Markdown", reply_markup=cancel_keyboard("back_to_main"))
             return
 
         if data == "btn_gift":
             u["step"] = "input_gift_code"
             save_user(u)
-            await query.edit_message_text("🎟️ **أدخل كود الهدية الخاص بك هنا:**", parse_mode="Markdown", reply_markup=cancel_keyboard("back_to_main"))
+            await query.edit_message_text("🎟️ **أدخل كود الهدية هنا:**", parse_mode="Markdown", reply_markup=cancel_keyboard("back_to_main"))
             return
 
         if data == "btn_buy_bot":
-            text = (
-                f"🍷 **خدمة إنشاء وتطوير البوتات الخاصة ⚙️**\n"
-                f"✨ ─────────────────── ✨\n"
-                f"هل تريد بوت ألعاب، شحن، أو سحب خاص بك بمواصفات عالية؟\n\n"
-                f"🚀 للتواصل المباشر مع المبرمج لتنفيذ مشروعك:\n"
-                f"👨‍💻 **قناة المبرمج:** @lerafree\n"
-                f"✨ ─────────────────── ✨"
-            )
             kb = InlineKeyboardMarkup([
                 [make_btn("قناة المبرمج", style="success", url="https://t.me/lerafree")],
                 [make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]
             ])
-            await query.edit_message_text(text, parse_mode="Markdown", reply_markup=kb)
+            await query.edit_message_text("🍷 **لطلب بوت خاص تواصل مع المبرمج:** @lerafree", parse_mode="Markdown", reply_markup=kb)
             return
 
         if data == "btn_logs":
@@ -2890,26 +2965,20 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             cursor.execute("SELECT action, amount, created_at FROM logs WHERE user_id = ? ORDER BY id DESC LIMIT 10", (str(user.id),))
             logs = cursor.fetchall()
             conn.close()
-
             if not logs:
                 await query.edit_message_text("🛑 **لا توجد عمليات مسجلة في حسابك حتى الآن.**", reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]]))
             else:
-                text = "🛑 **سجل العمليات الأخير 📑:**\n✨ ─────────────────── ✨\n"
+                text = "🛑 **سجل العمليات الأخير 📑:**\n"
                 for l in logs:
                     amt_str = f" (`{l['amount']:+,.2f}` NPS)" if l['amount'] != 0 else ""
-                    text += f"🔹 {l['action']}{amt_str}\n⏱️ `{l['created_at']}`\n\n"
-                text += "✨ ─────────────────── ✨"
+                    text += f"🔹 {l['action']}{amt_str} — `{l['created_at']}`\n"
                 await query.edit_message_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]]))
             return
 
         if data == "btn_support":
             u["step"] = "input_support_msg"
             save_user(u)
-            await query.edit_message_text(
-                "🌶️ **قسم الدعم الفني المباشر 👨‍💻**\n\n✍️ **أكتب استفسارك أو أرسل صورة المشكلة وسيقوم فريق الدعم بالرد عليك فوراً:**",
-                parse_mode="Markdown",
-                reply_markup=cancel_keyboard("back_to_main")
-            )
+            await query.edit_message_text("🌶️ **أكتب استفسارك أو أرسل صورة المشكلة وسيتم فتح تذكرة دعم فني مباشرة:**", parse_mode="Markdown", reply_markup=cancel_keyboard("back_to_main"))
             return
 
         # ----------------------------------------------------
@@ -2922,60 +2991,35 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 cursor = conn.cursor()
                 cursor.execute("SELECT * FROM deposits WHERE id = ?", (dep_id,))
                 dep = cursor.fetchone()
-
                 if not dep:
                     await query.answer("❌ طلب الشحن غير موجود.", show_alert=True)
                     conn.close()
                     return
-
                 dep_dict = dict(dep)
                 if dep_dict["status"] != "pending":
                     await query.answer("⚠️ تم معالجة هذا الطلب سابقاً.", show_alert=True)
                     conn.close()
                     return
-
                 cursor.execute("UPDATE deposits SET status = 'approved' WHERE id = ?", (dep_id,))
                 conn.commit()
-
                 dep_user_id = dep_dict["user_id"]
                 dep_amount = float(dep_dict["amount"])
-
                 dep_bonus_pct = float(get_setting("deposit_bonus_percent", "0"))
                 bonus_amt = dep_amount * (dep_bonus_pct / 100.0)
                 total_credit = dep_amount + bonus_amt
-
                 target_user = get_user(dep_user_id)
                 if target_user:
                     target_user["balance"] = target_user.get("balance", 0.0) + total_credit
                     save_user(target_user)
                     add_log(dep_user_id, f"تعبئة رصيد شحن مقبول #{dep_id}", total_credit)
-
                 conn.close()
-
-                # تفعيل الإحالة النشطة واحتساب مكافآتها بعد إتمام أول عملية شحن ناجحة
                 await activate_referral_on_first_deposit(dep_user_id, context)
-
                 await notify_channel_deposit_status(context.bot, dep_dict, "approved")
-
-                updated_target = get_user(dep_user_id)
-                new_bal = updated_target["balance"] if updated_target else 0.0
-
                 try:
-                    await context.bot.send_message(
-                        chat_id=dep_user_id,
-                        text=(
-                            f"✅ **تم قبول طلب الشحن الخاص بك (# {dep_id}) بنجاح!**\n\n"
-                            f"💰 **المبلغ المضاف:** `{dep_amount:,.2f}` NPS\n"
-                            f"🎁 **البونص الإضافي:** `{bonus_amt:,.2f}` NPS\n"
-                            f"💳 **إجمالي الرصيد المضاف تلقائياً:** `{total_credit:,.2f}` NPS\n"
-                            f"📈 **رصيدك الحالي:** `{new_bal:,.2f}` NPS"
-                        ),
-                        parse_mode="Markdown"
-                    )
+                    await context.bot.send_message(chat_id=dep_user_id, text=f"✅ **تم قبول طلب الشحن (# {dep_id}) وإضافة `{total_credit:,.2f}` NPS!**", parse_mode="Markdown")
                 except Exception:
                     pass
-
-                await query.edit_message_text(f"✅ **تمت الموافقة على طلب الشحن #{dep_id} وتعبئة الرصيد بـ `{total_credit:,.2f}` NPS بنجاح!**", parse_mode="Markdown")
+                await query.edit_message_text(f"✅ **تمت الموافقة على طلب الشحن #{dep_id}!**", parse_mode="Markdown")
                 return
 
             if data.startswith("rej_dep_"):
@@ -2984,33 +3028,23 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 cursor = conn.cursor()
                 cursor.execute("SELECT * FROM deposits WHERE id = ?", (dep_id,))
                 dep = cursor.fetchone()
-
                 if not dep:
                     await query.answer("❌ طلب الشحن غير موجود.", show_alert=True)
                     conn.close()
                     return
-
                 dep_dict = dict(dep)
                 if dep_dict["status"] != "pending":
                     await query.answer("⚠️ تم معالجة هذا الطلب سابقاً.", show_alert=True)
                     conn.close()
                     return
-
                 cursor.execute("UPDATE deposits SET status = 'rejected' WHERE id = ?", (dep_id,))
                 conn.commit()
                 conn.close()
-
                 await notify_channel_deposit_status(context.bot, dep_dict, "rejected")
-
                 try:
-                    await context.bot.send_message(
-                        chat_id=dep_dict["user_id"],
-                        text=f"❌ **عذراً، تم رفض طلب الشحن الخاص بك (# {dep_id}).**\nلأي استفسار يمكنك التواصل مع الدعم الفني.",
-                        parse_mode="Markdown"
-                    )
+                    await context.bot.send_message(chat_id=dep_dict["user_id"], text=f"❌ **تم رفض طلب الشحن (# {dep_id}).**", parse_mode="Markdown")
                 except Exception:
                     pass
-
                 await query.edit_message_text(f"❌ **تم رفض طلب الشحن #{dep_id}.**", parse_mode="Markdown")
                 return
 
@@ -3020,38 +3054,24 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 cursor = conn.cursor()
                 cursor.execute("SELECT * FROM withdrawals WHERE id = ?", (w_id,))
                 w = cursor.fetchone()
-
                 if not w:
                     await query.answer("❌ طلب السحب غير موجود.", show_alert=True)
                     conn.close()
                     return
-
                 w_dict = dict(w)
                 if w_dict["status"] != "pending":
                     await query.answer("⚠️ تم معالجة هذا الطلب سابقاً.", show_alert=True)
                     conn.close()
                     return
-
                 cursor.execute("UPDATE withdrawals SET status = 'approved' WHERE id = ?", (w_id,))
                 conn.commit()
                 conn.close()
-
                 await notify_channel_withdrawal_status(context.bot, w_dict, "approved")
-
                 try:
-                    await context.bot.send_message(
-                        chat_id=w_dict["user_id"],
-                        text=(
-                            f"✅ **تمت الموافقة على طلب السحب الخاص بك (# {w_id}) وتحويل الأرباح!**\n\n"
-                            f"💵 **الصافي المحول لحسابك:** `{w_dict['net_amount']:,.2f}` NPS\n"
-                            f"💳 **الحساب:** `{w_dict['acc_code']}`"
-                        ),
-                        parse_mode="Markdown"
-                    )
+                    await context.bot.send_message(chat_id=w_dict["user_id"], text=f"✅ **تمت الموافقة على طلب السحب (# {w_id}) وتحويل `{w_dict['net_amount']:,.2f}` NPS!**", parse_mode="Markdown")
                 except Exception:
                     pass
-
-                await query.edit_message_text(f"✅ **تمت الموافقة على طلب السحب #{w_id} وتأكيد التحويل!**", parse_mode="Markdown")
+                await query.edit_message_text(f"✅ **تمت الموافقة على طلب السحب #{w_id}!**", parse_mode="Markdown")
                 return
 
             if data.startswith("rej_w_"):
@@ -3060,58 +3080,44 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 cursor = conn.cursor()
                 cursor.execute("SELECT * FROM withdrawals WHERE id = ?", (w_id,))
                 w = cursor.fetchone()
-
                 if not w:
                     await query.answer("❌ طلب السحب غير موجود.", show_alert=True)
                     conn.close()
                     return
-
                 w_dict = dict(w)
                 if w_dict["status"] != "pending":
                     await query.answer("⚠️ تم معالجة هذا الطلب سابقاً.", show_alert=True)
                     conn.close()
                     return
-
                 cursor.execute("UPDATE withdrawals SET status = 'rejected' WHERE id = ?", (w_id,))
                 conn.commit()
                 conn.close()
-
                 refund_amt = float(w_dict["amount"])
                 target_user = get_user(w_dict["user_id"])
                 if target_user:
                     target_user["balance"] = target_user.get("balance", 0.0) + refund_amt
                     save_user(target_user)
                     add_log(w_dict["user_id"], f"إعادة رصيد سحب مرفوض #{w_id}", refund_amt)
-
                 await notify_channel_withdrawal_status(context.bot, w_dict, "rejected")
-
                 try:
-                    await context.bot.send_message(
-                        chat_id=w_dict["user_id"],
-                        text=(
-                            f"❌ **تم رفض طلب السحب الخاص بك (# {w_id}).**\n\n"
-                            f"💰 **تم إعادة المبلغ قدره `{refund_amt:,.2f}` NPS إلى رصيدك تلقائياً.**"
-                        ),
-                        parse_mode="Markdown"
-                    )
+                    await context.bot.send_message(chat_id=w_dict["user_id"], text=f"❌ **تم رفض طلب السحب (# {w_id}) وإعادة `{refund_amt:,.2f}` NPS لرصيدك.**", parse_mode="Markdown")
                 except Exception:
                     pass
-
-                await query.edit_message_text(f"❌ **تم رفض طلب السحب #{w_id} وإعادة المبلغ `{refund_amt:,.2f}` NPS إلى العميل تلقائياً.**", parse_mode="Markdown")
+                await query.edit_message_text(f"❌ **تم رفض طلب السحب #{w_id} وإعادة الرصيد.**", parse_mode="Markdown")
                 return
 
             if data.startswith("quick_add_"):
                 target_id = int(data.replace("quick_add_", ""))
                 u["step"] = "adm_input_add_bal"
                 save_user(u)
-                await query.edit_message_text(f"✍️ **أدخل المبلغ المراد إضافته للاعب `{target_id}` (مثال: `{target_id} 100`):**", reply_markup=cancel_keyboard("adm_sec_users"))
+                await query.edit_message_text(f"✍️ **أدخل المبلغ للاعب `{target_id}` (مثال: `{target_id} 100`):**", reply_markup=cancel_keyboard("adm_sec_users"))
                 return
 
             if data.startswith("quick_sub_"):
                 target_id = int(data.replace("quick_sub_", ""))
                 u["step"] = "adm_input_sub_bal"
                 save_user(u)
-                await query.edit_message_text(f"✍️ **أدخل المبلغ المراد خصمه من اللاعب `{target_id}` (مثال: `{target_id} 50`):**", reply_markup=cancel_keyboard("adm_sec_users"))
+                await query.edit_message_text(f"✍️ **أدخل المبلغ للخصم من `{target_id}` (مثال: `{target_id} 50`):**", reply_markup=cancel_keyboard("adm_sec_users"))
                 return
 
             if data.startswith("quick_ban_"):
@@ -3120,7 +3126,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 if t_user:
                     t_user["is_banned"] = 1
                     save_user(t_user)
-                await query.edit_message_text(f"🔴 تم حظر اللاعب `{target_id}` بنجاح.", reply_markup=InlineKeyboardMarkup([[make_btn("إدارة اللاعبين والأرصدة", style="primary", callback_data="adm_sec_users")]]))
+                await query.edit_message_text(f"🔴 تم حظر اللاعب `{target_id}`.", reply_markup=InlineKeyboardMarkup([[make_btn("إدارة اللاعبين والأرصدة", style="primary", callback_data="adm_sec_users")]]))
                 return
 
             if data.startswith("quick_unban_"):
@@ -3129,19 +3135,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 if t_user:
                     t_user["is_banned"] = 0
                     save_user(t_user)
-                await query.edit_message_text(f"🟢 تم فك حظر اللاعب `{target_id}` بنجاح.", reply_markup=InlineKeyboardMarkup([[make_btn("إدارة اللاعبين والأرصدة", style="primary", callback_data="adm_sec_users")]]))
-                return
-
-            if data.startswith("adm_rep_supp_"):
-                target_id = int(data.replace("adm_rep_supp_", ""))
-                u["step"] = f"adm_input_rep_supp_{target_id}"
-                save_user(u)
-                await context.bot.send_message(
-                    chat_id=query.message.chat_id,
-                    text=f"✍️ **أدخل الرد النصي أو أرسل صورة للعميل `{target_id}`:**",
-                    parse_mode="Markdown",
-                    reply_markup=cancel_keyboard("open_admin_panel")
-                )
+                await query.edit_message_text(f"🟢 تم فك حظر اللاعب `{target_id}`.", reply_markup=InlineKeyboardMarkup([[make_btn("إدارة اللاعبين والأرصدة", style="primary", callback_data="adm_sec_users")]]))
                 return
 
             if data == "adm_active_referrals":
@@ -3150,26 +3144,17 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 cursor.execute("SELECT user_id, full_name, referrals_count, active_referrals_count FROM users WHERE referrals_count > 0 OR active_referrals_count > 0 ORDER BY active_referrals_count DESC, referrals_count DESC LIMIT 15")
                 rows = cursor.fetchall()
                 conn.close()
-
-                if not rows:
-                    txt = "👥 **لا توجد إحالات مسجلة حالياً.**"
-                else:
-                    txt = "👥 **قائمة أعضاء الإحالات النشطة الأكثر استخداماً 📊:**\n✨ ─────────────────── ✨\n"
-                    for r in rows:
-                        txt += f"👤 {r['full_name']} (`{r['user_id']}`)\n👥 المدعوون: `{r['referrals_count']}` | 🟢 النشطة (بعد الشحن): `{r['active_referrals_count']}`\n\n"
-                    txt += "✨ ─────────────────── ✨\nلصرف مستحقات إحالة يدوي أرسل: `المعرف المبلغ`"
-
-                kb = InlineKeyboardMarkup([
-                    [make_btn("صرف مستحقات إحالة", style="success", callback_data="adm_pay_ref_due")],
-                    [make_btn("إدارة اللاعبين والأرصدة", style="danger", callback_data="adm_sec_users")]
-                ])
+                txt = "👥 **لا توجد إحالات مسجلة حالياً.**" if not rows else "👥 **قائمة الإحالات:**\n"
+                for r in rows:
+                    txt += f"👤 {r['full_name']} (`{r['user_id']}`) | الكل: `{r['referrals_count']}` | النشطة: `{r['active_referrals_count']}`\n"
+                kb = InlineKeyboardMarkup([[make_btn("صرف مستحقات إحالة", style="success", callback_data="adm_pay_ref_due")], [make_btn("إدارة اللاعبين والأرصدة", style="danger", callback_data="adm_sec_users")]])
                 await query.edit_message_text(txt, parse_mode="Markdown", reply_markup=kb)
                 return
 
             if data == "adm_pay_ref_due":
                 u["step"] = "adm_input_ref_payout"
                 save_user(u)
-                await query.edit_message_text("✍️ **أدخل معرف العميل والمبلغ المستحق (مثال: `7255100997 500`):**", reply_markup=cancel_keyboard("adm_active_referrals"))
+                await query.edit_message_text("✍️ **أدخل معرف العميل والمبلغ (مثال: `7255100997 500`):**", reply_markup=cancel_keyboard("adm_active_referrals"))
                 return
 
             if data == "adm_grant_spins_menu":
@@ -3178,13 +3163,13 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                     [make_btn("منح لفات للاعب معين", style="primary", callback_data="adm_grant_spins_user")],
                     [make_btn("خوارزمية العجلة والحظ", style="danger", callback_data="adm_sec_wheel")]
                 ])
-                await query.edit_message_text("🎰 **منح اللفات المجانية:**\nاختر فئة المنح المطلوب:", reply_markup=kb)
+                await query.edit_message_text("🎰 **منح اللفات المجانية الفعلية:**", reply_markup=kb)
                 return
 
             if data == "adm_grant_spins_all":
                 u["step"] = "adm_input_grant_spins_all"
                 save_user(u)
-                await query.edit_message_text("✍️ **أدخل عدد اللفات المراد منحها لجميع اللاعبين غير المحظورين:**", reply_markup=cancel_keyboard("adm_sec_wheel"))
+                await query.edit_message_text("✍️ **أدخل عدد اللفات لجميع اللاعبين:**", reply_markup=cancel_keyboard("adm_sec_wheel"))
                 return
 
             if data == "adm_grant_spins_user":
@@ -3195,27 +3180,20 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
             if data == "adm_channels_menu":
                 chans = get_cached_channels()
-                txt = "📢 **قنوات الاشتراك الإجباري الحالية:**\n✨ ─────────────────── ✨\n"
+                txt = "📢 **قنوات الاشتراك الإجباري الحالية:**\n"
                 kb = []
                 for ch in chans:
-                    txt += f"🔹 **{ch['channel_title']}** (`{ch['channel_id']}`)\n🔗 {ch['channel_link']}\n\n"
+                    txt += f"🔹 **{ch['channel_title']}** (`{ch['channel_id']}`)\n"
                     kb.append([make_btn(f"حذف {ch['channel_title']}", style="danger", callback_data=f"adm_del_ch_{ch['channel_id']}")])
-
                 kb.append([make_btn("إضافة قناة إجبارية جديدة", style="success", callback_data="adm_add_channel")])
-                kb.append([make_btn("القنوات والإشعارات", style="danger", callback_data="adm_sec_channels")])
-
+                kb.append([make_btn("إدارة قنوات البوت", style="danger", callback_data="adm_sec_channels")])
                 await query.edit_message_text(txt, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
                 return
 
             if data == "adm_add_channel":
                 u["step"] = "adm_input_add_channel"
                 save_user(u)
-                await query.edit_message_text(
-                    "✍️ **أرسل رابط القناة فقط (مثال: `https://t.me/lerafree`) أو قم بتحويل أي منشور من القناة إلى هنا مباشرة:**\n"
-                    "⚠️ ملاحظة: يرجى التأكد من رفع البوت مشرفاً في القناة.",
-                    parse_mode="Markdown",
-                    reply_markup=cancel_keyboard("adm_channels_menu")
-                )
+                await query.edit_message_text("✍️ **أرسل رابط القناة أو حوّل منشوراً منها هنا:**", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_channels_menu"))
                 return
 
             if data.startswith("adm_del_ch_"):
@@ -3226,7 +3204,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 conn.commit()
                 conn.close()
                 invalidate_channels_cache()
-                await query.edit_message_text(f"✅ تم حذف القناة `{ch_id}` بنجاح.", reply_markup=InlineKeyboardMarkup([[make_btn("قنوات الاشتراك الإجباري", style="primary", callback_data="adm_channels_menu")]]))
+                await query.edit_message_text(f"✅ تم حذف القناة `{ch_id}`.", reply_markup=InlineKeyboardMarkup([[make_btn("قنوات الاشتراك الإجباري", style="primary", callback_data="adm_channels_menu")]]))
                 return
 
             if data == "adm_dep_methods":
@@ -3235,33 +3213,27 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 cursor.execute("SELECT * FROM deposit_methods")
                 methods = cursor.fetchall()
                 conn.close()
-
-                txt = "💳 **حسابات ووسائل الشحن الحالية:**\n✨ ─────────────────── ✨\n"
+                txt = "💳 **وسائل الشحن الحالية:**\n"
                 kb = []
                 for m in methods:
-                    txt += f"💳 **{m['method_name']}** (ID: `{m['id']}`)\n📌 `{m['account_details']}`\n\n"
-                    kb.append([
-                        make_btn(f"تعديل {m['method_name']}", style="primary", callback_data=f"adm_edit_dep_m_{m['id']}"),
-                        make_btn("حذف", style="danger", callback_data=f"adm_del_dep_m_{m['id']}")
-                    ])
-
+                    txt += f"💳 **{m['method_name']}** (`{m['account_details']}`)\n"
+                    kb.append([make_btn(f"تعديل {m['method_name']}", style="primary", callback_data=f"adm_edit_dep_m_{m['id']}"), make_btn("حذف", style="danger", callback_data=f"adm_del_dep_m_{m['id']}")])
                 kb.append([make_btn("إضافة وسيلة شحن جديدة", style="success", callback_data="adm_add_dep_meth")])
                 kb.append([make_btn("الشحن والسحب والطلبات", style="danger", callback_data="adm_sec_finance")])
-
                 await query.edit_message_text(txt, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
                 return
 
             if data == "adm_add_dep_meth":
                 u["step"] = "adm_input_add_dep_meth"
                 save_user(u)
-                await query.edit_message_text("✍️ **أدخل اسم وسيلة الشحن والتفاصيل بالصيغة:**\n`اسم الوسيلة | تفاصيل الحساب`\n\nمثال:\n`سيريتل كاش | 00973427`", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_dep_methods"))
+                await query.edit_message_text("✍️ **أدخل بالصيغة:** `الاسم | التفاصيل`", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_dep_methods"))
                 return
 
             if data.startswith("adm_edit_dep_m_"):
                 m_id = data.replace("adm_edit_dep_m_", "")
                 u["step"] = f"adm_edit_dep_acc_{m_id}"
                 save_user(u)
-                await query.edit_message_text(f"✍️ **أدخل التفاصيل/الحساب الجديد لوسيلة الشحن #{m_id}:**", reply_markup=cancel_keyboard("adm_dep_methods"))
+                await query.edit_message_text(f"✍️ **أدخل التفاصيل الجديدة لوسيلة #{m_id}:**", reply_markup=cancel_keyboard("adm_dep_methods"))
                 return
 
             if data.startswith("adm_del_dep_m_"):
@@ -3271,7 +3243,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 cursor.execute("DELETE FROM deposit_methods WHERE id = ?", (m_id,))
                 conn.commit()
                 conn.close()
-                await query.edit_message_text(f"✅ تم حذف وسيلة الشحن #{m_id}.", reply_markup=InlineKeyboardMarkup([[make_btn("إدارة حسابات ووسائل الشحن", style="primary", callback_data="adm_dep_methods")]]))
+                await query.edit_message_text(f"✅ تم حذف وسيلة #{m_id}.", reply_markup=InlineKeyboardMarkup([[make_btn("إدارة حسابات ووسائل الشحن", style="primary", callback_data="adm_dep_methods")]]))
                 return
 
             if data == "adm_deposits":
@@ -3280,18 +3252,14 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 cursor.execute("SELECT * FROM deposits WHERE status = 'pending' ORDER BY id DESC LIMIT 10")
                 deps = cursor.fetchall()
                 conn.close()
-
                 if not deps:
-                    await query.edit_message_text("📥 **لا توجد طلبات شحن معلقة حالياً.**", reply_markup=InlineKeyboardMarkup([[make_btn("الشحن والسحب والطلبات", style="danger", callback_data="adm_sec_finance")]]))
+                    await query.edit_message_text("📥 **لا توجد طلبات شحن معلقة.**", reply_markup=InlineKeyboardMarkup([[make_btn("الشحن والسحب والطلبات", style="danger", callback_data="adm_sec_finance")]]))
                 else:
-                    txt = "📥 **طلبات الشحن المعلقة ⏳:**\n✨ ─────────────────── ✨\n"
+                    txt = "📥 **طلبات الشحن المعلقة:**\n"
                     kb = []
                     for d in deps:
-                        txt += f"📋 **طلب #{d['id']}** | العميل: `{d['user_id']}`\n💳 {d['method']} | 💰 `{d['amount']}` NPS\n📝 الإشعار: `{d['tx_id']}`\n⏱️ `{d['timestamp']}`\n\n"
-                        kb.append([
-                            make_btn(f"قبول #{d['id']}", style="success", callback_data=f"app_dep_{d['id']}"),
-                            make_btn(f"رفض #{d['id']}", style="danger", callback_data=f"rej_dep_{d['id']}")
-                        ])
+                        txt += f"#{d['id']} | `{d['user_id']}` | `{d['amount']}` NPS\n"
+                        kb.append([make_btn(f"قبول #{d['id']}", style="success", callback_data=f"app_dep_{d['id']}"), make_btn(f"رفض #{d['id']}", style="danger", callback_data=f"rej_dep_{d['id']}")])
                     kb.append([make_btn("الشحن والسحب والطلبات", style="danger", callback_data="adm_sec_finance")])
                     await query.edit_message_text(txt, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
                 return
@@ -3302,18 +3270,14 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 cursor.execute("SELECT * FROM withdrawals WHERE status = 'pending' ORDER BY id DESC LIMIT 10")
                 ws = cursor.fetchall()
                 conn.close()
-
                 if not ws:
-                    await query.edit_message_text("💸 **لا توجد طلبات سحب معلقة حالياً.**", reply_markup=InlineKeyboardMarkup([[make_btn("الشحن والسحب والطلبات", style="danger", callback_data="adm_sec_finance")]]))
+                    await query.edit_message_text("💸 **لا توجد طلبات سحب معلقة.**", reply_markup=InlineKeyboardMarkup([[make_btn("الشحن والسحب والطلبات", style="danger", callback_data="adm_sec_finance")]]))
                 else:
-                    txt = "💸 **طلبات السحب المعلقة ⏳:**\n✨ ─────────────────── ✨\n"
+                    txt = "💸 **طلبات السحب المعلقة:**\n"
                     kb = []
                     for w in ws:
-                        txt += f"📋 **طلب #{w['id']}** | العميل: `{w['user_id']}`\n💳 {w['method']} | 🔢 الحساب: `{w['acc_code']}`\n💰 المبلغ: `{w['amount']}` NPS (الصافي: `{w['net_amount']}` NPS)\n⏱️ `{w['timestamp']}`\n\n"
-                        kb.append([
-                            make_btn(f"موافقة ودفع #{w['id']}", style="success", callback_data=f"app_w_{w['id']}"),
-                            make_btn(f"رفض واسترجاع #{w['id']}", style="danger", callback_data=f"rej_w_{w['id']}")
-                        ])
+                        txt += f"#{w['id']} | `{w['user_id']}` | `{w['amount']}` NPS\n"
+                        kb.append([make_btn(f"موافقة #{w['id']}", style="success", callback_data=f"app_w_{w['id']}"), make_btn(f"رفض #{w['id']}", style="danger", callback_data=f"rej_w_{w['id']}")])
                     kb.append([make_btn("الشحن والسحب والطلبات", style="danger", callback_data="adm_sec_finance")])
                     await query.edit_message_text(txt, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
                 return
@@ -3324,23 +3288,20 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 cursor.execute("SELECT * FROM offers")
                 offs = cursor.fetchall()
                 conn.close()
-
-                txt = "🎁 **قائمة العروض الحالية 🔥:**\n✨ ─────────────────── ✨\n"
+                txt = "🎁 **العروض الحالية:**\n"
                 kb = []
                 for o in offs:
-                    txt += f"📌 **{o['title']}** (ID: `{o['id']}`)\n📝 {o['description']}\n\n"
+                    txt += f"📌 **{o['title']}**\n"
                     kb.append([make_btn(f"حذف {o['title']}", style="danger", callback_data=f"adm_del_offer_{o['id']}")])
-
                 kb.append([make_btn("إضافة عرض جديد", style="success", callback_data="adm_add_offer")])
                 kb.append([make_btn("الأكواد والهدايا والعروض", style="danger", callback_data="adm_sec_codes")])
-
                 await query.edit_message_text(txt, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
                 return
 
             if data == "adm_add_offer":
                 u["step"] = "adm_input_add_offer"
                 save_user(u)
-                await query.edit_message_text("✍️ **أدخل تفاصيل العرض بالصيغة:**\n`العنوان | الوصف | الرابط (اختياري)`\n\nمثال:\n`عرض الشحن المضاعف | اشحن 1000 واحصل على 500 بونص | https://t.me/example`", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_offers_menu"))
+                await query.edit_message_text("✍️ **أدخل العرض بالصيغة:** `العنوان | الوصف | الرابط`", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_offers_menu"))
                 return
 
             if data.startswith("adm_del_offer_"):
@@ -3354,11 +3315,8 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 return
 
             if data == "adm_code_restrictions":
-                kb = InlineKeyboardMarkup([
-                    [make_btn("إلغاء جميع التقييدات الزمنية للجميع", style="success", callback_data="adm_reset_code_restrictions")],
-                    [make_btn("الأكواد والهدايا والعروض", style="danger", callback_data="adm_sec_codes")]
-                ])
-                await query.edit_message_text("🔓 **إلغاء تقييدات الأكواد الزمنية (6 ساعات):**", reply_markup=kb)
+                kb = InlineKeyboardMarkup([[make_btn("إلغاء جميع التقييدات", style="success", callback_data="adm_reset_code_restrictions")], [make_btn("الأكواد والهدايا والعروض", style="danger", callback_data="adm_sec_codes")]])
+                await query.edit_message_text("🔓 **إلغاء تقييدات الأكواد الزمنية:**", reply_markup=kb)
                 return
 
             if data == "adm_reset_code_restrictions":
@@ -3367,7 +3325,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 cursor.execute("DELETE FROM code_restrictions")
                 conn.commit()
                 conn.close()
-                await query.edit_message_text("✅ **تم إلغاء التقييد الزمني لاستخدام الأكواد لجميع المستخدمين بنجاح!**", reply_markup=InlineKeyboardMarkup([[make_btn("الأكواد والهدايا والعروض", style="danger", callback_data="adm_sec_codes")]]))
+                await query.edit_message_text("✅ **تم إلغاء التقييد الزمني للجميع.**", reply_markup=InlineKeyboardMarkup([[make_btn("الأكواد والهدايا والعروض", style="danger", callback_data="adm_sec_codes")]]))
                 return
 
             if data == "adm_active_codes":
@@ -3376,23 +3334,10 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 cursor.execute("SELECT * FROM gift_codes")
                 codes = cursor.fetchall()
                 conn.close()
-
-                if not codes:
-                    txt = "🎟️ **لا توجد أكواد هدايا نشطة حالياً.**"
-                    kb = [
-                        [make_btn("إلغاء كود يدوياً", style="danger", callback_data="adm_del_code_manual")],
-                        [make_btn("الأكواد والهدايا والعروض", style="danger", callback_data="adm_sec_codes")]
-                    ]
-                else:
-                    txt = "🎟️ **الأكواد النشطة الحالية 🎁:**\n✨ ─────────────────── ✨\n"
-                    kb = []
-                    for c in codes:
-                        txt += f"🎫 الكود: `{c['code']}` | 💰 القيمة: `{c['amount']}` | 🔢 المتبقي: `{c['uses_left']}`\n"
-                        kb.append([make_btn(f"إلغاء الكود {c['code']}", style="danger", callback_data=f"adm_del_code_{c['code']}")])
-
-                    kb.append([make_btn("إلغاء كود يدوياً", style="danger", callback_data="adm_del_code_manual")])
-                    kb.append([make_btn("الأكواد والهدايا والعروض", style="danger", callback_data="adm_sec_codes")])
-
+                txt = "🎟️ **الأكواد النشطة:**\n" if codes else "🎟️ **لا توجد أكواد نشطة.**"
+                kb = [[make_btn(f"إلغاء {c['code']}", style="danger", callback_data=f"adm_del_code_{c['code']}")] for c in codes]
+                kb.append([make_btn("إلغاء كود يدوياً", style="danger", callback_data="adm_del_code_manual")])
+                kb.append([make_btn("الأكواد والهدايا والعروض", style="danger", callback_data="adm_sec_codes")])
                 await query.edit_message_text(txt, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
                 return
 
@@ -3403,71 +3348,67 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 cursor.execute("DELETE FROM gift_codes WHERE code = ?", (c_code,))
                 conn.commit()
                 conn.close()
-                await query.edit_message_text(f"✅ تم إلغاء الكود `{c_code}` بنجاح.", reply_markup=InlineKeyboardMarkup([[make_btn("الأكواد النشطة وإلغاء كود", style="primary", callback_data="adm_active_codes")]]))
+                await query.edit_message_text(f"✅ تم إلغاء الكود `{c_code}`.", reply_markup=InlineKeyboardMarkup([[make_btn("الأكواد النشطة وإلغاء كود", style="primary", callback_data="adm_active_codes")]]))
                 return
 
             if data == "adm_del_code_manual":
                 u["step"] = "adm_input_del_code_manual"
                 save_user(u)
-                await query.edit_message_text("✍️ **أدخل رمز الكود المراد حذفه وإلغائه يدوياً:**", reply_markup=cancel_keyboard("adm_active_codes"))
+                await query.edit_message_text("✍️ **أدخل رمز الكود لحذفه:**", reply_markup=cancel_keyboard("adm_active_codes"))
                 return
 
             if data == "adm_set_dep_bonus":
                 u["step"] = "adm_input_dep_bonus"
                 save_user(u)
-                curr = get_setting("deposit_bonus_percent", "0")
-                await query.edit_message_text(f"✍️ **النسبة الحالية لبونص الشحن هي `{curr}%`.**\nأدخل النسبة المئوية الجديدة بالأرقام (مثال: `10`):", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_sec_prices"))
+                await query.edit_message_text("✍️ **أدخل نسبة بونص الشحن الجديدة:**", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_sec_prices"))
                 return
 
             if data == "adm_set_w_commission":
                 u["step"] = "adm_input_w_commission"
                 save_user(u)
-                curr = get_setting("withdraw_commission_percent", "0")
-                await query.edit_message_text(f"✍️ **النسبة الحالية لعمولة السحب هي `{curr}%`.**\nأدخل النسبة المئوية الجديدة بالأرقام (مثال: `5`):", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_sec_prices"))
+                await query.edit_message_text("✍️ **أدخل نسبة عمولة السحب الجديدة:**", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_sec_prices"))
                 return
 
             if data == "adm_set_min_dep":
                 u["step"] = "adm_input_min_dep"
                 save_user(u)
-                curr = get_setting("min_deposit", "50")
-                await query.edit_message_text(f"✍️ **الحد الأدنى الحالي للشحن هو `{curr}` NPS.**\nأدخل الحد الأدنى الجديد بالأرقام:", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_sec_prices"))
+                await query.edit_message_text("✍️ **أدخل حد الشحن الأدنى الجديد:**", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_sec_prices"))
                 return
 
             if data == "adm_set_min_w":
                 u["step"] = "adm_input_min_w"
                 save_user(u)
-                curr = get_setting("min_withdraw", "1500")
-                await query.edit_message_text(f"✍️ **الحد الأدنى الحالي للسحب هو `{curr}` NPS.**\nأدخل الحد الأدنى الجديد بالأرقام:", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_sec_prices"))
+                await query.edit_message_text("✍️ **أدخل حد السحب الأدنى الجديد:**", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_sec_prices"))
                 return
 
             if data == "adm_add_bal":
                 u["step"] = "adm_input_add_bal"
                 save_user(u)
-                await query.edit_message_text("✍️ **أدخل ID العميل والمبلغ المراد إضافته (مثال: `7255100997 100`):**", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_sec_users"))
+                await query.edit_message_text("✍️ **أدخل ID العميل والمبلغ (مثال: `7255100997 100`):**", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_sec_users"))
                 return
 
             if data == "adm_sub_bal":
                 u["step"] = "adm_input_sub_bal"
                 save_user(u)
-                await query.edit_message_text("✍️ **أدخل ID العميل والمبلغ المراد خصمه (مثال: `7255100997 50`):**", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_sec_users"))
+                await query.edit_message_text("✍️ **أدخل ID العميل والمبلغ للخصم (مثال: `7255100997 50`):**", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_sec_users"))
                 return
 
             if data == "adm_batch_codes":
                 u["step"] = "adm_input_batch_codes"
                 save_user(u)
-                await query.edit_message_text("✍️ **أدخل بيانات الدفعة بالصيغة:**\n`عدد_الأكواد المبلغ عدد_الاستخدامات`\n\nمثال:\n`5 100 1`", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_sec_codes"))
+                await query.edit_message_text("✍️ **أدخل:** `العدد المبلغ الاستخدامات`", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_sec_codes"))
                 return
 
             if data == "adm_make_gift":
                 u["step"] = "adm_input_make_gift"
                 save_user(u)
-                await query.edit_message_text("✍️ **أدخل بيانات الكود الفردي بالصيغة:**\n`رمز_الكود المبلغ عدد_الاستخدامات`\n\nمثال:\n`GOLDEN2026 500 1`", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_sec_codes"))
+                await query.edit_message_text("✍️ **أدخل:** `الكود المبلغ الاستخدامات`", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_sec_codes"))
                 return
 
             if data == "adm_user_info":
                 u["step"] = "adm_input_user_info"
                 save_user(u)
-                await query.edit_message_text("✍️ **أدخل معرف ID العميل لعرض تفاصيله الكاملة:**", reply_markup=cancel_keyboard("adm_sec_users"))
+                await query.edit_message_text("✍️ **أدخل معرف ID العميل:**", reply_markup=cancel_keyboard("adm_sec_users"))
                 return
 
             if data == "adm_players_log":
@@ -3476,25 +3417,16 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 cursor.execute("SELECT full_name, user_id, games_played, total_spent, balance FROM users ORDER BY games_played DESC LIMIT 10")
                 top_players = cursor.fetchall()
                 conn.close()
-
-                txt = "🏆 **أبرز اللاعبين الأكثر نشاطاً في المنصة 📊:**\n✨ ─────────────────── ✨\n"
+                txt = "🏆 **أبرز اللاعبين:**\n"
                 for p in top_players:
-                    txt += f"👤 {p['full_name']} (`{p['user_id']}`)\n🎮 لعب: `{p['games_played']}` مرة | 💸 أنفق: `{p['total_spent']:,.2f}` NPS | 💰 رصيده: `{p['balance']:,.2f}` NPS\n\n"
-                txt += "✨ ─────────────────── ✨"
+                    txt += f"👤 {p['full_name']} (`{p['user_id']}`) | لعب: `{p['games_played']}` | رصيد: `{p['balance']:,.2f}`\n"
                 await query.edit_message_text(txt, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[make_btn("إدارة اللاعبين والأرصدة", style="danger", callback_data="adm_sec_users")]]))
                 return
 
             if data == "adm_list_admins":
                 adms = get_admin_ids()
-                txt = "👮 **قائمة المسؤولين (الأدمنية) الحاليين:**\n✨ ─────────────────── ✨\n"
-                for a in adms:
-                    txt += f"👑 ID: `{a}`\n"
-                txt += "✨ ─────────────────── ✨"
-
-                kb = InlineKeyboardMarkup([
-                    [make_btn("إضافة أدمن", style="success", callback_data="adm_add_admin"), make_btn("إزالة أدمن", style="danger", callback_data="adm_del_admin")],
-                    [make_btn("الإحصائيات والأدمنية", style="danger", callback_data="adm_sec_system")]
-                ])
+                txt = "👮 **قائمة الأدمنية:**\n" + "\n".join([f"👑 `{a}`" for a in adms])
+                kb = InlineKeyboardMarkup([[make_btn("إضافة أدمن", style="success", callback_data="adm_add_admin"), make_btn("إزالة أدمن", style="danger", callback_data="adm_del_admin")], [make_btn("الإحصائيات والأدمنية", style="danger", callback_data="adm_sec_system")]])
                 await query.edit_message_text(txt, parse_mode="Markdown", reply_markup=kb)
                 return
 
@@ -3503,30 +3435,19 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 cursor = conn.cursor()
                 cursor.execute("SELECT COUNT(*), SUM(balance), SUM(games_played), SUM(total_spent) FROM users")
                 total_users, total_bal, total_games, total_spent = cursor.fetchone()
-
                 cursor.execute("SELECT SUM(amount) FROM deposits WHERE status = 'approved'")
                 approved_deps = cursor.fetchone()[0] or 0.0
-
                 cursor.execute("SELECT SUM(amount) FROM withdrawals WHERE status = 'approved'")
                 approved_ws = cursor.fetchone()[0] or 0.0
-
                 conn.close()
-
-                total_users = total_users or 0
-                total_bal = total_bal or 0.0
-                total_games = total_games or 0
-                total_spent = total_spent or 0.0
-
                 txt = (
-                    f"📊 **الإحصائيات الشاملة للمنصة 🚀**\n"
-                    f"✨ ─────────────────── ✨\n"
-                    f"👥 **إجمالي المستخدمين:** `{total_users}` لاعب\n"
-                    f"💰 **مجموع أرصدة اللاعبين:** `{total_bal:,.2f}` NPS\n"
-                    f"📥 **إجمالي المقبول للشحن:** `{approved_deps:,.2f}` NPS\n"
-                    f"💸 **إجمالي المقبول للسحب:** `{approved_ws:,.2f}` NPS\n"
-                    f"🎮 **إجمالي الألعاب الملعوبة:** `{total_games}` لعبة\n"
-                    f"💵 **إجمالي الإنفاق في الألعاب:** `{total_spent:,.2f}` NPS\n"
-                    f"✨ ─────────────────── ✨"
+                    f"📊 **الإحصائيات الشاملة:**\n"
+                    f"👥 اللاعبين: `{total_users or 0}`\n"
+                    f"💰 الأرصدة: `{total_bal or 0.0:,.2f}` NPS\n"
+                    f"📥 الشحن المقبول: `{approved_deps:,.2f}` NPS\n"
+                    f"💸 السحب المقبول: `{approved_ws:,.2f}` NPS\n"
+                    f"🎮 الألعاب: `{total_games or 0}`\n"
+                    f"💵 الإنفاق: `{total_spent or 0.0:,.2f}` NPS"
                 )
                 await query.edit_message_text(txt, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[make_btn("الإحصائيات والأدمنية", style="danger", callback_data="adm_sec_system")]]))
                 return
@@ -3534,37 +3455,37 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             if data == "adm_user_boost":
                 u["step"] = "adm_input_user_boost"
                 save_user(u)
-                await query.edit_message_text("✍️ **أدخل ID العميل ونسبة الحظ الإضافية (مثال: `7255100997 10`):**", reply_markup=cancel_keyboard("adm_sec_wheel"))
+                await query.edit_message_text("✍️ **أدخل ID العميل ونسبة الحظ (مثال: `7255100997 10`):**", reply_markup=cancel_keyboard("adm_sec_wheel"))
                 return
 
             if data == "adm_ban":
                 u["step"] = "adm_input_ban_id"
                 save_user(u)
-                await query.edit_message_text("✍️ **أدخل ID العميل المراد حظره:**", reply_markup=cancel_keyboard("adm_sec_users"))
+                await query.edit_message_text("✍️ **أدخل ID العميل لحذره:**", reply_markup=cancel_keyboard("adm_sec_users"))
                 return
 
             if data == "adm_unban":
                 u["step"] = "adm_input_unban_id"
                 save_user(u)
-                await query.edit_message_text("✍️ **أدخل ID العميل المراد فك حظره:**", reply_markup=cancel_keyboard("adm_sec_users"))
+                await query.edit_message_text("✍️ **أدخل ID العميل لفك حظره:**", reply_markup=cancel_keyboard("adm_sec_users"))
                 return
 
             if data == "adm_bc_txt":
                 u["step"] = "adm_input_bc_txt"
                 save_user(u)
-                await query.edit_message_text("✍️ **أرسل النص المراد إذاعته لجميع المستخدمين (سيتم الإرسال بالخلفية دون توقف البوت):**", reply_markup=cancel_keyboard("adm_sec_broadcast"))
+                await query.edit_message_text("✍️ **أرسل النص المراد إذاعته:**", reply_markup=cancel_keyboard("adm_sec_broadcast"))
                 return
 
             if data == "adm_bc_img":
                 u["step"] = "adm_input_bc_img"
                 save_user(u)
-                await query.edit_message_text("🖼️ **أرسل الصورة مع الوصف المراد إذاعتها لجميع المستخدمين (سيتم الإرسال بالخلفية دون توقف البوت):**", reply_markup=cancel_keyboard("adm_sec_broadcast"))
+                await query.edit_message_text("🖼️ **أرسل الصورة مع الوصف للإذاعة:**", reply_markup=cancel_keyboard("adm_sec_broadcast"))
                 return
 
             if data == "adm_pm_txt":
                 u["step"] = "adm_input_pm_txt"
                 save_user(u)
-                await query.edit_message_text("✍️ **أدخل بيانات الرسالة بالصيغة:**\n`ID_العميل | النص`\n\nمثال:\n`7255100997 | تم شحن حسابك بنجاح`", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_sec_broadcast"))
+                await query.edit_message_text("✍️ **أدخل:** `ID_العميل | النص`", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_sec_broadcast"))
                 return
 
             if data == "adm_add_admin":
@@ -3576,22 +3497,36 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             if data == "adm_del_admin":
                 u["step"] = "adm_input_del_admin"
                 save_user(u)
-                await query.edit_message_text("✍️ **أدخل ID المستخدم لسحب صلاحيات الأدمن منه:**", reply_markup=cancel_keyboard("adm_sec_system"))
+                await query.edit_message_text("✍️ **أدخل ID المستخدم لسحب صلاحياته:**", reply_markup=cancel_keyboard("adm_sec_system"))
                 return
 
     except Exception as e:
         logger.error(f"Error in handle_callback_query: {e}")
 
 # ----------------------------------------------------
-# 16. نقطة التشغيل الرئيسية (Main Function)
+# 18. نقطة التشغيل الرئيسية (مع قفل النسخة الواحدة ومسح الجلسات السابقة وتنظيف الذاكرة)
 # ----------------------------------------------------
+async def _post_init(application: Application):
+    # مسح أي جلسات Webhook قديمة لمنع التعارض
+    try:
+        await application.bot.delete_webhook(drop_pending_updates=True)
+        logger.info("Cleared old webhook and pending updates.")
+    except Exception as e:
+        logger.warning(f"delete_webhook warning: {e}")
+    # تشغيل مهمة تفريغ الذاكرة اليومية
+    asyncio.create_task(daily_memory_cleanup_task())
+
 def main():
     global bot_loop, tg_app
+
+    if not acquire_single_instance_lock():
+        sys.exit(0)
 
     application = (
         Application.builder()
         .token(BOT_TOKEN)
         .concurrent_updates(True)
+        .post_init(_post_init)
         .build()
     )
     tg_app = application
@@ -3602,12 +3537,12 @@ def main():
     application.add_handler(MessageHandler(filters.CONTACT, handle_contact))
     application.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, handle_text_messages))
 
-    logger.info("Golden Games Telegram Bot initialized successfully!")
+    logger.info("Golden Games Telegram Bot initialized successfully (Single Instance Mode)!")
 
     loop = asyncio.get_event_loop()
     bot_loop = loop
 
-    application.run_polling(drop_pending_updates=True)
+    application.run_polling(drop_pending_updates=True, close_loop=False)
 
 if __name__ == "__main__":
     main()
