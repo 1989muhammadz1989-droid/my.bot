@@ -11,7 +11,9 @@ import gc
 import sqlite3
 import threading
 import fcntl
-from datetime import datetime
+import hashlib
+import urllib.request
+from datetime import datetime, timedelta
 
 from telegram import (
     Update,
@@ -166,7 +168,6 @@ DEFAULT_BUTTONS = {
     "btn_referral": ("رابط الإحالة", "primary", ""),
     "btn_send_proof": ("إرسال إثبات الفوز", "primary", ""),
     "btn_gift": ("استخدام كود هدية", "success", ""),
-    "btn_buy_bot": ("طلب بوت خاص", "primary", ""),
     "btn_logs": ("سجل العمليات", "primary", ""),
     "btn_support": ("الدعم الفني المباشر", "primary", ""),
     "btn_dev_channel": ("قناة المبرمج", "primary", ""),
@@ -228,6 +229,12 @@ def init_neon_db():
                 referral_mode TEXT,
                 is_verified INTEGER DEFAULT 0,
                 phone_verified INTEGER DEFAULT 0,
+                device_verified INTEGER DEFAULT 0,
+                device_id TEXT,
+                device_ip TEXT,
+                device_country TEXT,
+                device_city TEXT,
+                device_override_approved INTEGER DEFAULT 0,
                 welcome_bonus_claimed INTEGER DEFAULT 0,
                 referral_credited INTEGER DEFAULT 0,
                 is_banned INTEGER DEFAULT 0,
@@ -237,13 +244,18 @@ def init_neon_db():
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
-        # التأكد من إضافة الأعمدة الجديدة في حال كان الجدول موجوداً مسبقاً
         alter_cols = [
             ("referred_by", "BIGINT"),
             ("referral_code", "TEXT"),
             ("referral_mode", "TEXT"),
             ("is_verified", "INTEGER DEFAULT 0"),
             ("phone_verified", "INTEGER DEFAULT 0"),
+            ("device_verified", "INTEGER DEFAULT 0"),
+            ("device_id", "TEXT"),
+            ("device_ip", "TEXT"),
+            ("device_country", "TEXT"),
+            ("device_city", "TEXT"),
+            ("device_override_approved", "INTEGER DEFAULT 0"),
             ("welcome_bonus_claimed", "INTEGER DEFAULT 0"),
             ("referral_credited", "INTEGER DEFAULT 0"),
             ("captcha_answer", "TEXT"),
@@ -323,11 +335,12 @@ def restore_from_neon_to_sqlite():
         sconn = get_db()
         scur = sconn.cursor()
 
-        # 1. استعادة المستخدمين وأرصدتهم
         cur.execute("""
             SELECT user_id, full_name, phone, balance, free_spins, games_played, total_spent,
                    referred_by, referral_code, referrals_count, active_referrals_count, referral_mode,
-                   is_verified, phone_verified, welcome_bonus_claimed, referral_credited,
+                   is_verified, phone_verified, device_verified, device_id, device_ip,
+                   device_country, device_city, device_override_approved,
+                   welcome_bonus_claimed, referral_credited,
                    is_banned, captcha_answer, step, custom_boost
             FROM users_sync
         """)
@@ -337,22 +350,21 @@ def restore_from_neon_to_sqlite():
                 INSERT OR REPLACE INTO users (
                     user_id, full_name, phone, balance, free_spins, games_played, total_spent,
                     referred_by, referral_code, referrals_count, active_referrals_count, referral_mode,
-                    is_verified, phone_verified, welcome_bonus_claimed, referral_credited,
+                    is_verified, phone_verified, device_verified, device_id, device_ip,
+                    device_country, device_city, device_override_approved,
+                    welcome_bonus_claimed, referral_credited,
                     is_banned, captcha_answer, step, custom_boost, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
             """, r)
 
-        # 2. استعادة إعدادات لوحة الإدارة
         cur.execute("SELECT key, value FROM settings_sync")
         for k, v in cur.fetchall():
             scur.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (k, v))
 
-        # 3. استعادة الأدمنية
         cur.execute("SELECT user_id FROM admins_sync")
         for (aid,) in cur.fetchall():
             scur.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (aid,))
 
-        # 4. استعادة قنوات الاشتراك الإجباري
         cur.execute("SELECT channel_id, channel_title, channel_link FROM channels_sync")
         ch_rows = cur.fetchall()
         if ch_rows:
@@ -360,12 +372,10 @@ def restore_from_neon_to_sqlite():
             for r in ch_rows:
                 scur.execute("INSERT OR REPLACE INTO channels (channel_id, channel_title, channel_link) VALUES (?, ?, ?)", r)
 
-        # 5. استعادة تخصيص الأزرار
         cur.execute("SELECT btn_key, label, style, custom_emoji_id FROM button_configs_sync")
         for r in cur.fetchall():
             scur.execute("INSERT OR REPLACE INTO button_configs (btn_key, label, style, custom_emoji_id) VALUES (?, ?, ?, ?)", r)
 
-        # 6. استعادة وسائل الشحن
         cur.execute("SELECT id, method_name, account_details FROM deposit_methods_sync")
         dm_rows = cur.fetchall()
         if dm_rows:
@@ -373,7 +383,6 @@ def restore_from_neon_to_sqlite():
             for r in dm_rows:
                 scur.execute("INSERT OR REPLACE INTO deposit_methods (id, method_name, account_details) VALUES (?, ?, ?)", r)
 
-        # 7. استعادة العروض
         cur.execute("SELECT id, title, description, link FROM offers_sync")
         off_rows = cur.fetchall()
         if off_rows:
@@ -381,7 +390,6 @@ def restore_from_neon_to_sqlite():
             for r in off_rows:
                 scur.execute("INSERT OR REPLACE INTO offers (id, title, description, link) VALUES (?, ?, ?, ?)", r)
 
-        # 8. استعادة أكواد الهدايا
         cur.execute("SELECT code, amount, uses_left FROM gift_codes_sync")
         gc_rows = cur.fetchall()
         if gc_rows:
@@ -411,9 +419,11 @@ def sync_user_to_neon(user_data: dict):
                 INSERT INTO users_sync (
                     user_id, full_name, phone, balance, free_spins, games_played, total_spent,
                     referred_by, referral_code, referrals_count, active_referrals_count, referral_mode,
-                    is_verified, phone_verified, welcome_bonus_claimed, referral_credited,
+                    is_verified, phone_verified, device_verified, device_id, device_ip,
+                    device_country, device_city, device_override_approved,
+                    welcome_bonus_claimed, referral_credited,
                     is_banned, captcha_answer, step, custom_boost, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
                 ON CONFLICT (user_id) DO UPDATE SET
                     full_name = EXCLUDED.full_name,
                     phone = EXCLUDED.phone,
@@ -428,6 +438,12 @@ def sync_user_to_neon(user_data: dict):
                     referral_mode = EXCLUDED.referral_mode,
                     is_verified = EXCLUDED.is_verified,
                     phone_verified = EXCLUDED.phone_verified,
+                    device_verified = EXCLUDED.device_verified,
+                    device_id = EXCLUDED.device_id,
+                    device_ip = EXCLUDED.device_ip,
+                    device_country = EXCLUDED.device_country,
+                    device_city = EXCLUDED.device_city,
+                    device_override_approved = EXCLUDED.device_override_approved,
                     welcome_bonus_claimed = EXCLUDED.welcome_bonus_claimed,
                     referral_credited = EXCLUDED.referral_credited,
                     is_banned = EXCLUDED.is_banned,
@@ -450,6 +466,12 @@ def sync_user_to_neon(user_data: dict):
                 user_data.get("referral_mode"),
                 int(user_data.get("is_verified", 0)),
                 int(user_data.get("phone_verified", 0)),
+                int(user_data.get("device_verified", 0)),
+                user_data.get("device_id", ""),
+                user_data.get("device_ip", ""),
+                user_data.get("device_country", ""),
+                user_data.get("device_city", ""),
+                int(user_data.get("device_override_approved", 0)),
                 int(user_data.get("welcome_bonus_claimed", 0)),
                 int(user_data.get("referral_credited", 0)),
                 int(user_data.get("is_banned", 0)),
@@ -582,6 +604,12 @@ def init_db():
             referral_mode TEXT,
             is_verified INTEGER DEFAULT 0,
             phone_verified INTEGER DEFAULT 0,
+            device_verified INTEGER DEFAULT 0,
+            device_id TEXT,
+            device_ip TEXT,
+            device_country TEXT,
+            device_city TEXT,
+            device_override_approved INTEGER DEFAULT 0,
             welcome_bonus_claimed INTEGER DEFAULT 0,
             referral_credited INTEGER DEFAULT 0,
             is_banned INTEGER DEFAULT 0,
@@ -601,6 +629,12 @@ def init_db():
         ("referral_mode", "TEXT"),
         ("is_verified", "INTEGER DEFAULT 0"),
         ("phone_verified", "INTEGER DEFAULT 0"),
+        ("device_verified", "INTEGER DEFAULT 0"),
+        ("device_id", "TEXT"),
+        ("device_ip", "TEXT"),
+        ("device_country", "TEXT"),
+        ("device_city", "TEXT"),
+        ("device_override_approved", "INTEGER DEFAULT 0"),
         ("welcome_bonus_claimed", "INTEGER DEFAULT 0"),
         ("referral_credited", "INTEGER DEFAULT 0"),
         ("is_banned", "INTEGER DEFAULT 0"),
@@ -616,6 +650,7 @@ def init_db():
                 logger.warning(f"Note on adding {col_name}: {e}")
 
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_phone ON users(phone);")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_device_id ON users(device_id);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_banned ON users(is_banned);")
     cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_ref_code ON users(referral_code) WHERE referral_code IS NOT NULL;")
 
@@ -743,6 +778,9 @@ def init_db():
         ('referral_reward', '50'),
         ('referral_reward_enabled', '0'),
         ('referral_spin_enabled', '1'),
+        ('active_ref_profit_percent', '10'),
+        ('active_ref_dist_days', '5'),
+        ('last_ref_dist_ts', '0'),
         ('deposit_bonus_percent', '0'),
         ('withdraw_commission_percent', '0'),
         ('min_withdraw', '1500'),
@@ -752,6 +790,7 @@ def init_db():
         ('entry_channel_id', ''),
         ('ref_channel_id', ''),
         ('bonus_channel_id', ''),
+        ('device_channel_id', ''),
         ('support_group_id', ''),
         ('wheel_prob_luck', '25'),
         ('wheel_prob_5', '20'),
@@ -768,6 +807,9 @@ def init_db():
     ]
     for key, val in defaults:
         cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (key, str(val)))
+
+    # حذف زر طلب بوت إن كان موجوداً سابقاً
+    cursor.execute("DELETE FROM button_configs WHERE btn_key = 'btn_buy_bot'")
 
     for b_key, (b_label, b_style, b_emoji) in DEFAULT_BUTTONS.items():
         cursor.execute(
@@ -948,12 +990,16 @@ def save_user(user_data: dict):
         INSERT OR REPLACE INTO users (
             user_id, full_name, phone, balance, free_spins, games_played, total_spent,
             referred_by, referral_code, referrals_count, active_referrals_count, referral_mode,
-            is_verified, phone_verified, welcome_bonus_claimed, referral_credited,
+            is_verified, phone_verified, device_verified, device_id, device_ip,
+            device_country, device_city, device_override_approved,
+            welcome_bonus_claimed, referral_credited,
             is_banned, captcha_answer, step, custom_boost, updated_at
         ) VALUES (
             ?, ?, ?, ?, ?, ?, ?,
             ?, ?, ?, ?, ?,
-            ?, ?, ?, ?,
+            ?, ?, ?, ?, ?,
+            ?, ?, ?,
+            ?, ?,
             ?, ?, ?, ?, CURRENT_TIMESTAMP
         )
     """, (
@@ -971,6 +1017,12 @@ def save_user(user_data: dict):
         user_data.get("referral_mode"),
         int(user_data.get("is_verified", 0)),
         int(user_data.get("phone_verified", 0)),
+        int(user_data.get("device_verified", 0)),
+        user_data.get("device_id", ""),
+        user_data.get("device_ip", ""),
+        user_data.get("device_country", ""),
+        user_data.get("device_city", ""),
+        int(user_data.get("device_override_approved", 0)),
         int(user_data.get("welcome_bonus_claimed", 0)),
         int(user_data.get("referral_credited", 0)),
         int(user_data.get("is_banned", 0)),
@@ -982,7 +1034,7 @@ def save_user(user_data: dict):
     conn.close()
     sync_user_to_neon(user_data)
 
-def create_user(user_id: int, full_name: str, referred_by=None, step="start"):
+def create_user(user_id: int, full_name: str, referred_by=None, step="phone"):
     existing = get_user(user_id)
     if existing:
         return existing
@@ -1005,6 +1057,12 @@ def create_user(user_id: int, full_name: str, referred_by=None, step="start"):
         "referral_mode": None,
         "is_verified": 0,
         "phone_verified": 0,
+        "device_verified": 0,
+        "device_id": "",
+        "device_ip": "",
+        "device_country": "",
+        "device_city": "",
+        "device_override_approved": 0,
         "welcome_bonus_claimed": 0,
         "referral_credited": 0,
         "is_banned": 0,
@@ -1022,6 +1080,211 @@ def add_log(user_id: int, action: str, amount: float = 0.0):
                    (str(user_id), action, float(amount)))
     conn.commit()
     conn.close()
+
+# ----------------------------------------------------
+# 6.1 دوال إشعارات فوز العجلة وحساب أرباح الإحالات النشطة
+# ----------------------------------------------------
+async def notify_wheel_win(bot, user_id: int, win_amount: float):
+    """إرسال إشعار للعميل داخل البوت عند لف العجلة والربح مع المبلغ ورصيده الحالي."""
+    try:
+        u = get_user(user_id)
+        curr_bal = float(u.get("balance", 0.0)) if u else 0.0
+        await bot.send_message(
+            chat_id=user_id,
+            text=(
+                f"🎉 **مبروك! ربحت في عجلة الحظ!** 🎡\n"
+                f"✨ ─────────────────── ✨\n"
+                f"🎁 **مبلغ الربح:** `{win_amount:,.2f}` NPS\n"
+                f"💰 **رصيدك الحالي:** `{curr_bal:,.2f}` NPS\n"
+                f"✨ ─────────────────── ✨"
+            ),
+            parse_mode="Markdown"
+        )
+    except Exception as e:
+        logger.warning(f"Failed to send wheel win notification to {user_id}: {e}")
+
+def calculate_active_referral_payouts():
+    """
+    حساب المستحقين لأرباح الإحالة النشطة:
+    يُحسب لكل مُحيل:
+      - عدد الإحالات النشطة (referral_credited = 1)
+      - إجمالي حرق (إنفاق) إحالاته: SUM(total_spent)
+      - إجمالي سحب إحالاته (الموافق عليه أو المعلق): SUM(withdrawals.amount)
+      - الصافي = إجمالي الحرق - إجمالي السحب
+      - إذا كان السحب أعلى من أو يساوي الحرق => غير مؤهل (0)
+      - إذا كان الحرق أعلى من السحب => مؤهل ويحصل على نسبة active_ref_profit_percent (افتراضي 10%) من الصافي
+    """
+    profit_pct = float(get_setting("active_ref_profit_percent", "10"))
+    conn = get_db()
+    cursor = conn.cursor()
+
+    cursor.execute("""
+        SELECT DISTINCT referred_by
+        FROM users
+        WHERE referred_by IS NOT NULL AND referral_credited = 1
+    """)
+    referrer_ids = [row[0] for row in cursor.fetchall() if row[0]]
+
+    total_active_refs = 0
+    eligible_list = []
+    ineligible_list = []
+    total_due_amount = 0.0
+
+    for ref_id in referrer_ids:
+        ref_user = cursor.execute("SELECT user_id, full_name FROM users WHERE user_id = ?", (ref_id,)).fetchone()
+        if not ref_user:
+            continue
+
+        # الإحالات النشطة فقط (التي أتمت شحناً فعلياً)
+        cursor.execute("""
+            SELECT user_id, COALESCE(total_spent, 0.0) AS spent
+            FROM users
+            WHERE referred_by = ? AND referral_credited = 1
+        """, (ref_id,))
+        refs = cursor.fetchall()
+        active_count = len(refs)
+        if active_count == 0:
+            continue
+        total_active_refs += active_count
+
+        ref_child_ids = [r["user_id"] for r in refs]
+        total_burn = sum(float(r["spent"] or 0.0) for r in refs)
+
+        placeholders = ",".join("?" for _ in ref_child_ids)
+        cursor.execute(
+            f"SELECT COALESCE(SUM(amount), 0.0) FROM withdrawals WHERE user_id IN ({placeholders}) AND status IN ('approved', 'pending')",
+            tuple(ref_child_ids)
+        )
+        total_withdrawn = float(cursor.fetchone()[0] or 0.0)
+
+        net_burn = total_burn - total_withdrawn
+        if total_withdrawn >= total_burn or net_burn <= 0:
+            ineligible_list.append({
+                "user_id": ref_id,
+                "full_name": ref_user["full_name"] or "لاعب",
+                "active_count": active_count,
+                "total_burn": total_burn,
+                "total_withdrawn": total_withdrawn,
+                "net_burn": net_burn,
+                "due": 0.0
+            })
+        else:
+            due = round(net_burn * (profit_pct / 100.0), 2)
+            if due > 0:
+                total_due_amount += due
+                eligible_list.append({
+                    "user_id": ref_id,
+                    "full_name": ref_user["full_name"] or "لاعب",
+                    "active_count": active_count,
+                    "total_burn": total_burn,
+                    "total_withdrawn": total_withdrawn,
+                    "net_burn": net_burn,
+                    "due": due
+                })
+            else:
+                ineligible_list.append({
+                    "user_id": ref_id,
+                    "full_name": ref_user["full_name"] or "لاعب",
+                    "active_count": active_count,
+                    "total_burn": total_burn,
+                    "total_withdrawn": total_withdrawn,
+                    "net_burn": net_burn,
+                    "due": 0.0
+                })
+
+    conn.close()
+    return {
+        "profit_pct": profit_pct,
+        "total_active_refs": total_active_refs,
+        "eligible_count": len(eligible_list),
+        "ineligible_count": len(ineligible_list),
+        "total_due_amount": round(total_due_amount, 2),
+        "eligible": eligible_list,
+        "ineligible": ineligible_list
+    }
+
+async def distribute_active_referral_profits(bot, admin_notify_id: int = None):
+    """توزيع أرباح الإحالة النشطة وإرسال إشعارات للمؤهلين وغير المؤهلين."""
+    report = calculate_active_referral_payouts()
+    paid_count = 0
+    total_paid = 0.0
+
+    for item in report["eligible"]:
+        uid = int(item["user_id"])
+        due = float(item["due"])
+        t_user = get_user(uid)
+        if not t_user:
+            continue
+        t_user["balance"] = float(t_user.get("balance", 0.0)) + due
+        save_user(t_user)
+        add_log(uid, f"توزيع أرباح الإحالة النشطة ({report['profit_pct']}%)", due)
+        paid_count += 1
+        total_paid += due
+        try:
+            await bot.send_message(
+                chat_id=uid,
+                text=(
+                    f"🎉 **تم توزيع أرباح الإحالة النشطة!**\n"
+                    f"✨ ─────────────────── ✨\n"
+                    f"💰 **المبلغ الذي حصلت عليه:** `{due:,.2f}` NPS\n"
+                    f"📊 **إجمالي حرق إحالاتك:** `{item['total_burn']:,.2f}` NPS\n"
+                    f"💸 **إجمالي سحب إحالاتك:** `{item['total_withdrawn']:,.2f}` NPS\n"
+                    f"💵 **رصيدك الحالي:** `{t_user['balance']:,.2f}` NPS\n"
+                    f"✨ ─────────────────── ✨"
+                ),
+                parse_mode="Markdown"
+            )
+        except Exception:
+            pass
+
+    for item in report["ineligible"]:
+        uid = int(item["user_id"])
+        try:
+            await bot.send_message(
+                chat_id=uid,
+                text=(
+                    f"ℹ️ **تحديث توزيع أرباح الإحالة النشطة:**\n"
+                    f"⚠️ **أنت غير مؤهل** في هذه الدورة لأن إجمالي سحب إحالاتك (`{item['total_withdrawn']:,.2f}` NPS) أعلى من أو يساوي إجمالي الحرق (`{item['total_burn']:,.2f}` NPS)."
+                ),
+                parse_mode="Markdown"
+            )
+        except Exception:
+            pass
+
+    set_setting("last_ref_dist_ts", str(int(time.time())))
+
+    if admin_notify_id:
+        try:
+            await bot.send_message(
+                chat_id=admin_notify_id,
+                text=(
+                    f"✅ **اكتمل توزيع أرباح الإحالة النشطة بنجاح!**\n"
+                    f"👥 **عدد المستحقين المدفوع لهم:** `{paid_count}`\n"
+                    f"🚫 **غير المؤهلين (تم إشعارهم):** `{len(report['ineligible'])}`\n"
+                    f"💰 **إجمالي المبلغ الموزع:** `{total_paid:,.2f}` NPS"
+                ),
+                parse_mode="Markdown",
+                reply_markup=InlineKeyboardMarkup([[make_btn("الإحالات النشطة والمستحقات", style="primary", callback_data="adm_active_referrals")]])
+            )
+        except Exception:
+            pass
+    return paid_count, total_paid
+
+async def auto_ref_distribution_task(application: Application):
+    """مهمة خلفية تفحص دورياً إن كان قد حان موعد التوزيع التلقائي كل X أيام (افتراضي 5 أيام)."""
+    while True:
+        try:
+            await asyncio.sleep(3600)  # كل ساعة
+            dist_days = max(1, int(float(get_setting("active_ref_dist_days", "5"))))
+            last_ts = int(float(get_setting("last_ref_dist_ts", "0")))
+            now_ts = int(time.time())
+            if last_ts == 0:
+                set_setting("last_ref_dist_ts", str(now_ts))
+                continue
+            if (now_ts - last_ts) >= (dist_days * 86400):
+                await distribute_active_referral_profits(application.bot, admin_notify_id=DEFAULT_ADMIN_ID)
+        except Exception as e:
+            logger.error(f"Error in auto_ref_distribution_task: {e}")
 
 # ----------------------------------------------------
 # 7. إشعارات القنوات المخصصة فقط (دون إرسال إشعارات للبوت)
@@ -1048,6 +1311,48 @@ async def send_to_channel(bot, setting_key: str, text: str, reply_markup=None, p
     except Exception as e:
         logger.error(f"Error sending notice to {setting_key}: {e}")
         return None
+
+async def send_device_info_to_channel(bot, user_id: int, full_name: str, username: str, ip: str, location: str, device_id: str, is_duplicate: bool = False, is_vpn: bool = False):
+    uname_str = f"@{username}" if username else "بدون معرف"
+    if is_duplicate:
+        text = (
+            f"🚨 **تنبيه: شخص حاول الدخول من نفس الجوال (حساب مكرر)!**\n"
+            f"✨ ─────────────────── ✨\n"
+            f"👤 **الاسم:** {full_name}\n"
+            f"🔖 **اليوزر:** {uname_str}\n"
+            f"🆔 **المعرف:** `{user_id}`\n"
+            f"🌐 **IP:** `{ip}`\n"
+            f"📍 **الموقع:** {location}\n"
+            f"📱 **Device ID:** `{device_id}`\n"
+            f"✨ ─────────────────── ✨"
+        )
+        kb = InlineKeyboardMarkup([[make_btn("تمشيها؟", style="success", callback_data=f"allow_dev_{user_id}")]])
+        await send_to_channel(bot, "device_channel_id", text, reply_markup=kb)
+    elif is_vpn:
+        text = (
+            f"⚠️ **محاولة تحقق مرفوضة (VPN / خارج سوريا):**\n"
+            f"✨ ─────────────────── ✨\n"
+            f"👤 **الاسم:** {full_name} ({uname_str})\n"
+            f"🆔 **المعرف:** `{user_id}`\n"
+            f"🌐 **IP:** `{ip}`\n"
+            f"📍 **الموقع:** {location}\n"
+            f"📱 **Device ID:** `{device_id}`\n"
+            f"✨ ─────────────────── ✨"
+        )
+        await send_to_channel(bot, "device_channel_id", text)
+    else:
+        text = (
+            f"✅ **تم التحقق من هاتف جديد بنجاح:**\n"
+            f"✨ ─────────────────── ✨\n"
+            f"👤 **الاسم:** {full_name}\n"
+            f"🔖 **اليوزر:** {uname_str}\n"
+            f"🆔 **المعرف:** `{user_id}`\n"
+            f"🌐 **IP:** `{ip}`\n"
+            f"📍 **الموقع:** {location}\n"
+            f"📱 **Device ID:** `{device_id}`\n"
+            f"✨ ─────────────────── ✨"
+        )
+        await send_to_channel(bot, "device_channel_id", text)
 
 async def send_deposit_to_channel(bot, dep_id: int, user, method: str, amount: float, tx_id: str, photo_file_id: str = None):
     caption = (
@@ -1181,16 +1486,30 @@ def build_sub_keyboard(unsubscribed_channels: list) -> InlineKeyboardMarkup:
     keyboard.append([make_btn("تحقق من الاشتراك الآن", style="success", callback_data="check_subscription_status")])
     return InlineKeyboardMarkup(keyboard)
 
+def build_device_verify_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    verify_url = f"{SERVER_URL}/verify-device?uid={user_id}"
+    return InlineKeyboardMarkup([
+        [make_btn("التحقق من الهاتف", style="danger", web_app=WebAppInfo(url=verify_url))],
+        [make_btn("تحققت من الهاتف، متابعة", style="success", callback_data="check_device_verified")]
+    ])
+
 def cancel_keyboard(target="back_to_main"):
     return InlineKeyboardMarkup([[make_btn("إلغاء العملية والعودة", style="danger", callback_data=target)]])
 
 async def process_referral_on_join(user_id: int, invited_name: str, context: ContextTypes.DEFAULT_TYPE):
+    """
+    لا يتم احتساب الإحالة إلا بعد اجتياز التحقق من الهاتف (أو موافقة الأدمن بـ تمشيها؟).
+    """
     try:
         conn = get_db()
         cursor = conn.cursor()
-        cursor.execute("SELECT referred_by, referral_mode FROM users WHERE user_id = ?", (user_id,))
+        cursor.execute("SELECT referred_by, referral_mode, device_verified, device_override_approved FROM users WHERE user_id = ?", (user_id,))
         row = cursor.fetchone()
         if not row:
+            conn.close()
+            return
+
+        if not (row["device_verified"] == 1 or row["device_override_approved"] == 1):
             conn.close()
             return
 
@@ -1355,6 +1674,8 @@ async def process_welcome_bonus(user_id: int, context: ContextTypes.DEFAULT_TYPE
             return
         if u.get("captcha_answer") != "passed" or u.get("phone_verified") != 1:
             return
+        if not (u.get("device_verified") == 1 or u.get("device_override_approved") == 1):
+            return
         if u.get("welcome_bonus_claimed", 0) == 1:
             return
 
@@ -1369,6 +1690,7 @@ async def process_welcome_bonus(user_id: int, context: ContextTypes.DEFAULT_TYPE
             WHERE user_id = ?
               AND welcome_bonus_claimed = 0
               AND phone_verified = 1
+              AND (device_verified = 1 OR device_override_approved = 1)
               AND is_banned = 0
             """,
             (welcome_bonus, user_id)
@@ -1477,7 +1799,7 @@ def main_menu_keyboard(is_admin=False):
         [_cfg_btn("btn_offers", callback_data="btn_offers"), _cfg_btn("btn_deposit", callback_data="btn_deposit")],
         [_cfg_btn("btn_withdraw", callback_data="btn_withdraw"), _cfg_btn("btn_account", callback_data="btn_account")],
         [_cfg_btn("btn_referral", callback_data="btn_referral"), _cfg_btn("btn_send_proof", callback_data="btn_send_proof")],
-        [_cfg_btn("btn_gift", callback_data="btn_gift"), _cfg_btn("btn_buy_bot", callback_data="btn_buy_bot")],
+        [_cfg_btn("btn_gift", callback_data="btn_gift")],
         [_cfg_btn("btn_logs", callback_data="btn_logs"), _cfg_btn("btn_support", callback_data="btn_support")],
         [_cfg_btn("btn_dev_channel", url="https://t.me/lerafree")]
     ]
@@ -1511,6 +1833,7 @@ def admin_panel_keyboard():
     maint_active = is_maintenance_active()
     maint_label = "وضع الصيانة: مغلق حالياً" if maint_active else "وضع الصيانة: البوت يعمل"
     maint_style = "danger" if maint_active else "success"
+    verify_url = f"{SERVER_URL}/verify-device"
 
     keyboard = [
         [make_btn(maint_label, style=maint_style, callback_data="adm_toggle_maint")],
@@ -1518,7 +1841,7 @@ def admin_panel_keyboard():
         [make_btn("الشحن والسحب والطلبات", style="success", callback_data="adm_sec_finance"), make_btn("إدارة اللاعبين والأرصدة", style="primary", callback_data="adm_sec_users")],
         [make_btn("الأكواد والهدايا والعروض", style="primary", callback_data="adm_sec_codes"), make_btn("إدارة قنوات البوت", style="primary", callback_data="adm_sec_channels")],
         [make_btn("الإذاعة والرسائل الجماعية", style="primary", callback_data="adm_sec_broadcast"), make_btn("تخصيص الأزرار والإيموجي", style="primary", callback_data="adm_sec_buttons")],
-        [make_btn("الإحصائيات والأدمنية", style="primary", callback_data="adm_sec_system")],
+        [make_btn("موقع تحقق جوال", style="danger", web_app=WebAppInfo(url=verify_url)), make_btn("الإحصائيات والأدمنية", style="primary", callback_data="adm_sec_system")],
         [make_btn("العودة للقائمة الرئيسية", style="danger", callback_data="back_to_main")]
     ]
     return InlineKeyboardMarkup(keyboard)
@@ -1535,6 +1858,9 @@ def admin_sec_prices_keyboard():
     ref_spin_enabled = get_setting("referral_spin_enabled", "1") == "1"
     ref_spin_status = "مفعل" if ref_spin_enabled else "معطل"
 
+    active_ref_pct = get_setting("active_ref_profit_percent", "10")
+    active_ref_days = get_setting("active_ref_dist_days", "5")
+
     dep_bonus = get_setting("deposit_bonus_percent", "0")
     w_comm = get_setting("withdraw_commission_percent", "0")
     min_dep = get_setting("min_deposit", "50")
@@ -1545,6 +1871,8 @@ def admin_sec_prices_keyboard():
          make_btn("تعديل قيمة الترحيبي", style="primary", callback_data="adm_set_welcome_amt")],
         [make_btn(f"مكافأة الإحالة ({ref_amt} NPS): {ref_status}", style="success" if ref_enabled else "danger", callback_data="adm_toggle_ref_bonus"),
          make_btn("تعديل قيمة الإحالة", style="primary", callback_data="adm_set_ref_amt")],
+        [make_btn(f"نسبة أرباح الإحالة النشطة ({active_ref_pct}%)", style="success", callback_data="adm_set_active_ref_pct"),
+         make_btn(f"التوزيع كل ({active_ref_days}) أيام", style="primary", callback_data="adm_set_active_ref_days")],
         [make_btn(f"لفة الإحالة المجانية (فوري عند الانضمام): {ref_spin_status}", style="success" if ref_spin_enabled else "danger", callback_data="adm_toggle_ref_spin")],
         [make_btn(f"بونص الشحن ({dep_bonus}%)", style="primary", callback_data="adm_set_dep_bonus"),
          make_btn(f"عمولة السحب ({w_comm}%)", style="primary", callback_data="adm_set_w_commission")],
@@ -1556,7 +1884,6 @@ def admin_sec_prices_keyboard():
 def admin_sec_wheel_keyboard():
     return InlineKeyboardMarkup([
         [make_btn("تعديل نسب خوارزمية العجلة", style="primary", callback_data="adm_wheel_algo")],
-        [make_btn("تعديل حظ لاعب معين", style="primary", callback_data="adm_user_boost")],
         [make_btn("منح لفات مجانية", style="success", callback_data="adm_grant_spins_menu")],
         [make_btn("لوحة الإدارة العليا", style="danger", callback_data="open_admin_panel")]
     ])
@@ -1597,6 +1924,7 @@ def admin_sec_channels_keyboard():
     tx_ch = get_setting("tx_channel_id", "") or "غير محددة"
     w_ch = get_setting("withdraw_channel_id", "") or "غير محددة"
     bonus_ch = get_setting("bonus_channel_id", "") or "غير محددة"
+    device_ch = get_setting("device_channel_id", "") or "غير محددة"
     supp_grp = get_setting("support_group_id", "") or "غير محددة"
     return InlineKeyboardMarkup([
         [make_btn("قنوات الاشتراك الإجباري", style="primary", callback_data="adm_channels_menu")],
@@ -1605,6 +1933,7 @@ def admin_sec_channels_keyboard():
         [make_btn(f"قناة طلبات الشحن: {tx_ch}", style="success", callback_data="adm_set_ch_tx")],
         [make_btn(f"قناة طلبات السحب: {w_ch}", style="danger", callback_data="adm_set_ch_withdraw")],
         [make_btn(f"قناة البونص الترحيبي: {bonus_ch}", style="primary", callback_data="adm_set_ch_bonus")],
+        [make_btn(f"قناة معلومات الجوال: {device_ch}", style="danger", callback_data="adm_set_ch_device")],
         [make_btn(f"كروب الدعم (نظام التذاكر): {supp_grp}", style="success", callback_data="adm_set_ch_support")],
         [make_btn("لوحة الإدارة العليا", style="danger", callback_data="open_admin_panel")]
     ])
@@ -1655,6 +1984,11 @@ def admin_single_button_edit_keyboard(btn_key: str):
 
 # ----------------------------------------------------
 # 11. المعالجات والأوامر الرئيسية
+# تسلسل الحماية الجديد:
+# 1) مشاركة رقم الهاتف
+# 2) حلاوة الجبن (حمصية أم حموية)
+# 3) التحقق من الهاتف عبر الويب (حصراً في سوريا + منع VPN + منع تعدد الحسابات من نفس الجوال)
+# 4) الاشتراك الإجباري بالقنوات
 # ----------------------------------------------------
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
@@ -1686,7 +2020,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     if cand != user.id:
                         ref_id = cand
 
-            u = create_user(user.id, user.full_name, referred_by=ref_id, step='captcha')
+            u = create_user(user.id, user.full_name, referred_by=ref_id, step='phone')
 
             username_str = f" (@{user.username})" if user.username else ""
             ref_msg = f"\n🔗 **تمت الإحالة بواسطة:** `{ref_id}`" if ref_id else ""
@@ -1701,33 +2035,49 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             await send_to_channel(context.bot, "entry_channel_id", entry_msg)
 
-            if ref_id:
-                await process_referral_on_join(user.id, user.full_name, context)
-
+            btn = ReplyKeyboardMarkup([[KeyboardButton("مشاركة الرقم للتوثيق", request_contact=True)]], resize_keyboard=True, one_time_keyboard=True)
             msg = (
                 f"👋 **أهلاً بك يا {user.full_name} في منصة Golden Games!** 🎮\n\n"
-                f"🛡️ **اختبار الأمان:**\n"
-                f"ما هي الحلاوة الجبن الأصلية؟ (حمصية أم حموية؟)\n"
-                f"✍️ أرسل إجابتك للبدء:"
+                f"📱 **الخطوة 1:** يرجى مشاركة رقم هاتفك الشخصي لمرة واحدة لتأكيد الحساب والبدء:"
             )
-            await update.message.reply_text(msg, parse_mode="Markdown")
+            await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=btn)
             return
 
         step = u.get("step", "main")
 
-        if step == "captcha":
-            await update.message.reply_text("⚠️ **يرجى الإجابة على سؤال الأمان أولاً:**\nما هي الحلاوة الجبن الأصلية؟ (حمصية أم حموية؟)")
-            return
-
+        # 1) مشاركة الرقم
         if not u.get("phone_verified") or step == "phone":
             btn = ReplyKeyboardMarkup([[KeyboardButton("مشاركة الرقم للتوثيق", request_contact=True)]], resize_keyboard=True, one_time_keyboard=True)
-            await update.message.reply_text("📱 **يرجى مشاركة رقمك لمرة واحدة فقط لتأكيد الحساب والبدء:**", reply_markup=btn)
+            await update.message.reply_text("📱 **الخطوة 1:** يرجى مشاركة رقمك لمرة واحدة فقط لتأكيد الحساب والبدء:", reply_markup=btn)
             return
 
+        # 2) حلاوة الجبن
+        if u.get("captcha_answer") != "passed" or step == "captcha":
+            u["step"] = "captcha"
+            save_user(u)
+            await update.message.reply_text("⚠️ **الخطوة 2 - اختبار الأمان:**\nما هي الحلاوة الجبن الأصلية؟ (حمصية أم حموية؟)\n✍️ أرسل إجابتك:")
+            return
+
+        # 3) التحقق من الهاتف عبر صفحة الويب (حصراً سوريا + منع تكرار الجوال)
+        if not (u.get("device_verified") == 1 or u.get("device_override_approved") == 1) or step == "device_verify":
+            u["step"] = "device_verify"
+            save_user(u)
+            await update.message.reply_text(
+                "🛡️ **الخطوة 3 - حماية الجهاز:**\n"
+                "اضغط على زر **التحقق من الهاتف** أدناه لفحص جهازك وموقعك (يجب أن تكون في سوريا وبدون VPN):",
+                parse_mode="Markdown",
+                reply_markup=build_device_verify_keyboard(user.id)
+            )
+            return
+
+        # 4) الاشتراك الإجباري
         is_subscribed, unsubscribed = await check_user_channels_subscription(context.bot, user.id)
         if not is_subscribed:
             await update.message.reply_text("⚠️ **يرجى الاشتراك بالقنوات أولاً للحصول على البونص واستخدام البوت:**", reply_markup=build_sub_keyboard(unsubscribed), parse_mode="Markdown")
             return
+
+        if u.get("referred_by") and u.get("referral_mode") != "joined_counted":
+            await process_referral_on_join(user.id, user.full_name, context)
 
         await process_welcome_bonus(user.id, context)
         await send_main_dashboard(chat_id, user.id, user.full_name, is_admin, context)
@@ -1900,7 +2250,7 @@ async def handle_photo_messages(update: Update, context: ContextTypes.DEFAULT_TY
         logger.error(f"Error handling photo messages: {e}")
 
 # ----------------------------------------------------
-# 14. معالجة التواصل والتوثيق
+# 14. معالجة التواصل والتوثيق (الخطوة 1: مشاركة الرقم -> ثم الخطوة 2: حلاوة الجبن)
 # ----------------------------------------------------
 async def handle_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
@@ -1927,23 +2277,107 @@ async def handle_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
         u["phone"] = contact.phone_number
         u["is_verified"] = 1
         u["phone_verified"] = 1
-        u["step"] = "channels"
+        u["step"] = "captcha"
         save_user(u)
 
         await update.message.reply_text(
-            "✅ **تم توثيق رقم هاتفك بنجاح!**",
+            "✅ **تم توثيق رقم هاتفك بنجاح!**\n\n"
+            "🛡️ **الخطوة 2 - اختبار الأمان:**\n"
+            "ما هي الحلاوة الجبن الأصلية؟ (حمصية أم حموية؟)\n"
+            "✍️ أرسل إجابتك للمتابعة:",
             reply_markup=ReplyKeyboardRemove(),
             parse_mode="Markdown"
         )
+    except Exception as e:
+        logger.error(f"Error handling contact: {e}")
+
+# ----------------------------------------------------
+# 14.1 معالجة بيانات الويب آب (التحقق من الهاتف) إن أرسلت عبر tg.sendData
+# ----------------------------------------------------
+async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        user = update.effective_user
+        raw = update.message.web_app_data.data
+        data = json.loads(raw)
+        if data.get("type") != "device_verify":
+            return
+
+        device_id = str(data.get("device_id", "")).strip() or hashlib.sha256(f"{user.id}".encode()).hexdigest()[:16]
+        ip = str(data.get("ip", "unknown")).strip()
+        country = str(data.get("country", "")).strip().upper()
+        city = str(data.get("city", "")).strip()
+        is_vpn = bool(data.get("is_vpn", False))
+        location = f"{country} - {city}".strip(" -") or "غير معروف"
+
+        u = get_user(user.id) or create_user(user.id, user.full_name)
+        u["device_ip"] = ip
+        u["device_country"] = country
+        u["device_city"] = city
+
+        if is_vpn or country not in ("SY", "SYRIA"):
+            save_user(u)
+            await send_device_info_to_channel(
+                context.bot, user.id, user.full_name, user.username or "",
+                ip, location, device_id, is_duplicate=False, is_vpn=True
+            )
+            await update.message.reply_text(
+                "🚫 **طفي الفي بي ان وحاول مرة تانية!**\nالدخول مسموح حصراً من داخل سوريا.",
+                parse_mode="Markdown",
+                reply_markup=build_device_verify_keyboard(user.id)
+            )
+            return
+
+        conn = get_db()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT user_id FROM users WHERE device_id = ? AND device_verified = 1 AND user_id != ?",
+            (device_id, user.id)
+        )
+        dup_row = cursor.fetchone()
+        conn.close()
+
+        if dup_row and u.get("device_override_approved", 0) != 1:
+            u["device_id"] = device_id
+            u["device_verified"] = 0
+            u["step"] = "device_verify"
+            save_user(u)
+            await send_device_info_to_channel(
+                context.bot, user.id, user.full_name, user.username or "",
+                ip, location, device_id, is_duplicate=True, is_vpn=False
+            )
+            await update.message.reply_text(
+                "🚫 **انت داخل من قبل بغير حساب، مابصير تفوت اكتر من مرة من نفس الجوال!**",
+                parse_mode="Markdown"
+            )
+            return
+
+        u["device_id"] = device_id
+        u["device_verified"] = 1
+        u["step"] = "channels"
+        save_user(u)
+
+        await send_device_info_to_channel(
+            context.bot, user.id, user.full_name, user.username or "",
+            ip, location, device_id, is_duplicate=False, is_vpn=False
+        )
+
+        if u.get("referred_by") and u.get("referral_mode") != "joined_counted":
+            await process_referral_on_join(user.id, user.full_name, context)
+
+        await update.message.reply_text("✅ **تم التحقق من جهازك وموقعك (سوريا) بنجاح!**", parse_mode="Markdown")
 
         is_subscribed, unsubscribed = await check_user_channels_subscription(context.bot, user.id)
         if not is_subscribed:
-            await update.message.reply_text("⚠️ **الخطوة الأخيرة: يرجى الاشتراك بالقنوات لاستلام البونص ودخول البوت:**", reply_markup=build_sub_keyboard(unsubscribed), parse_mode="Markdown")
+            await update.message.reply_text(
+                "⚠️ **الخطوة الأخيرة: يرجى الاشتراك بالقنوات لاستلام البونص ودخول البوت:**",
+                reply_markup=build_sub_keyboard(unsubscribed),
+                parse_mode="Markdown"
+            )
         else:
             await process_welcome_bonus(user.id, context)
             await send_main_dashboard(update.effective_chat.id, user.id, user.full_name, is_admin_user(user.id), context)
     except Exception as e:
-        logger.error(f"Error handling contact: {e}")
+        logger.error(f"Error handling webapp data: {e}")
 
 # ----------------------------------------------------
 # 15. استخراج معلومات القناة تلقائياً من رابط أو رسالة محولة
@@ -2086,13 +2520,19 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                 )
             return
 
+        # الخطوة 2: حلاوة الجبن -> ثم الخطوة 3: التحقق من الهاتف
         if step == "captcha":
             if text in ["حموية", "حمويه"]:
-                u["step"] = "phone"
+                u["step"] = "device_verify"
                 u["captcha_answer"] = "passed"
                 save_user(u)
-                btn = ReplyKeyboardMarkup([[KeyboardButton("مشاركة الرقم للتوثيق", request_contact=True)]], resize_keyboard=True, one_time_keyboard=True)
-                await message.reply_text("✅ **إجابة صحيحة 100%! ابن أصول.**\n\n📱 **الخطوة التالية: يرجى مشاركة رقم هاتفك للتوثيق:**", reply_markup=btn)
+                await message.reply_text(
+                    "✅ **إجابة صحيحة 100%! ابن أصول.**\n\n"
+                    "🛡️ **الخطوة 3 - التحقق من الهاتف:**\n"
+                    "اضغط على الزر أدناه لفحص جهازك وموقعك (حصراً في سوريا وبدون VPN):",
+                    parse_mode="Markdown",
+                    reply_markup=build_device_verify_keyboard(user.id)
+                )
             else:
                 await message.reply_text("❌ إجابة خاطئة! السؤال: ما هي الحلاوة الجبن الأصلية؟ (حمصية أم حموية؟)")
             return
@@ -2360,6 +2800,32 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                     await message.reply_text("❌ أدخل رقم صحيح بالأرقام.", reply_markup=cancel_keyboard("adm_sec_prices"))
                 return
 
+            if step == "adm_input_active_ref_pct":
+                try:
+                    pct = float(text)
+                    if pct < 0:
+                        raise ValueError()
+                    set_setting("active_ref_profit_percent", str(pct))
+                    u["step"] = "main"
+                    save_user(u)
+                    await message.reply_text(f"✅ **تم تعديل نسبة أرباح الإحالة النشطة إلى:** `{pct}%`", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[make_btn("الأسعار والحدود والبونصات", style="primary", callback_data="adm_sec_prices")]]))
+                except Exception:
+                    await message.reply_text("❌ أدخل نسبة مئوية صحيحة بالأرقام (مثال: 10).", reply_markup=cancel_keyboard("adm_sec_prices"))
+                return
+
+            if step == "adm_input_active_ref_days":
+                try:
+                    days = int(text)
+                    if days < 1:
+                        raise ValueError()
+                    set_setting("active_ref_dist_days", str(days))
+                    u["step"] = "main"
+                    save_user(u)
+                    await message.reply_text(f"✅ **تم تعديل فترة توزيع أرباح الإحالة النشطة إلى كل:** `{days}` أيام", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[make_btn("الأسعار والحدود والبونصات", style="primary", callback_data="adm_sec_prices")]]))
+                except Exception:
+                    await message.reply_text("❌ أدخل عدداً صحيحاً للأيام (مثال: 5).", reply_markup=cancel_keyboard("adm_sec_prices"))
+                return
+
             if step.startswith("adm_edit_dep_acc_"):
                 m_id = step.replace("adm_edit_dep_acc_", "")
                 conn = get_db()
@@ -2458,23 +2924,6 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                     await message.reply_text(f"✅ تم تحديث نسبة الخيار بنجاح إلى: `{val}%` (يُطبق فوراً على سيرفر العجلة)", reply_markup=InlineKeyboardMarkup([[make_btn("تعديل نسب خوارزمية العجلة", style="primary", callback_data="adm_wheel_algo")]]))
                 except Exception:
                     await message.reply_text("❌ أدخل نسبة مئوية صحيحة بالأرقام (مثال: 15.5).", reply_markup=cancel_keyboard("adm_wheel_algo"))
-                return
-
-            if step == "adm_input_user_boost":
-                try:
-                    parts = text.split()
-                    target_id, boost_val = int(parts[0]), float(parts[1])
-                    t_user = get_user(target_id)
-                    if not t_user:
-                        await message.reply_text("❌ العميل غير موجود.", reply_markup=cancel_keyboard("adm_sec_wheel"))
-                        return
-                    t_user["custom_boost"] = boost_val
-                    save_user(t_user)
-                    u["step"] = "main"
-                    save_user(u)
-                    await message.reply_text(f"✅ تم تعديل حظ العميل `{target_id}` بمقدار إضافي: `{boost_val}%` بنجاح!", reply_markup=InlineKeyboardMarkup([[make_btn("خوارزمية العجلة والحظ", style="primary", callback_data="adm_sec_wheel")]]))
-                except Exception:
-                    await message.reply_text("❌ صيغة خاطئة. مثال: `7255100997 10`", reply_markup=cancel_keyboard("adm_sec_wheel"))
                 return
 
             if step == "adm_input_grant_spins_all":
@@ -2667,14 +3116,15 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                     save_user(u)
                     ref_str = f"`{t_user.get('referred_by')}`" if t_user.get('referred_by') else "بدون"
                     banned_str = "🔴 محظور" if t_user.get('is_banned') else "🟢 نشط"
+                    dev_str = "🟢 متحقق" if (t_user.get('device_verified') or t_user.get('device_override_approved')) else "🔴 غير متحقق"
                     info_txt = (
                         f"🔍 **تفاصيل العميل `# {target_id}`:**\n"
                         f"✨ ─────────────────── ✨\n"
                         f"👤 **الاسم الكامل:** {t_user.get('full_name', 'غير محدد')}\n"
                         f"📱 **رقم الهاتف:** `{t_user.get('phone', 'غير موثق')}`\n"
+                        f"🛡️ **حالة تحقق الجوال:** {dev_str}\n"
                         f"💰 **الرصيد الحالي:** `{t_user.get('balance', 0.0):,.2f}` NPS\n"
                         f"🎡 **اللفات المجانية:** `{t_user.get('free_spins', 0)}` لفة\n"
-                        f"🎯 **حظ العميل الإضافي:** `+{t_user.get('custom_boost', 0.0)}%`\n"
                         f"🎮 **عدد الألعاب الملعوبة:** `{t_user.get('games_played', 0)}` لعبة\n"
                         f"💸 **إجمالي الإنفاق:** `{t_user.get('total_spent', 0.0):,.2f}` NPS\n"
                         f"🔑 **رمز الإحالة الفريد:** `{t_user.get('referral_code', '')}`\n"
@@ -2818,6 +3268,61 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     try:
         await query.answer()
 
+        # زر تمشيها؟ في قناة معلومات الجوال
+        if data.startswith("allow_dev_") and is_admin_user(user.id):
+            target_uid = int(data.replace("allow_dev_", ""))
+            t_user = get_user(target_uid)
+            if t_user:
+                t_user["device_override_approved"] = 1
+                t_user["device_verified"] = 1
+                t_user["step"] = "channels"
+                save_user(t_user)
+                if t_user.get("referred_by") and t_user.get("referral_mode") != "joined_counted":
+                    await process_referral_on_join(target_uid, t_user.get("full_name", "لاعب"), context)
+                try:
+                    await query.edit_message_text(
+                        query.message.text + f"\n\n✅ **تمت الموافقة (تمشيها؟) بواسطة الإدارة للعميل `{target_uid}`.**",
+                        parse_mode="Markdown"
+                    )
+                except Exception:
+                    pass
+                try:
+                    is_sub, unsub = await check_user_channels_subscription(context.bot, target_uid)
+                    if not is_sub:
+                        await context.bot.send_message(
+                            chat_id=target_uid,
+                            text="✅ **تم قبول دخولك من قبل الإدارة!**\n⚠️ يرجى الاشتراك بالقنوات التالية للدخول:",
+                            reply_markup=build_sub_keyboard(unsub),
+                            parse_mode="Markdown"
+                        )
+                    else:
+                        await process_welcome_bonus(target_uid, context)
+                        await context.bot.send_message(chat_id=target_uid, text="✅ **تم قبول دخولك من قبل الإدارة! مرحباً بك.**", parse_mode="Markdown")
+                        await send_main_dashboard(target_uid, target_uid, t_user.get("full_name", "لاعب"), is_admin_user(target_uid), context)
+                except Exception:
+                    pass
+            return
+
+        if data == "check_device_verified":
+            u = get_user(user.id)
+            if u and (u.get("device_verified") == 1 or u.get("device_override_approved") == 1):
+                if u.get("referred_by") and u.get("referral_mode") != "joined_counted":
+                    await process_referral_on_join(user.id, user.full_name, context)
+                is_sub, unsub = await check_user_channels_subscription(context.bot, user.id)
+                if not is_sub:
+                    await query.edit_message_text(
+                        "⚠️ **الخطوة الأخيرة: يرجى الاشتراك بالقنوات لاستلام البونص ودخول البوت:**",
+                        reply_markup=build_sub_keyboard(unsub),
+                        parse_mode="Markdown"
+                    )
+                else:
+                    await process_welcome_bonus(user.id, context)
+                    await query.edit_message_text("✅ **تم التحقق بنجاح! مرحباً بك.**", parse_mode="Markdown")
+                    await send_main_dashboard(query.message.chat_id, user.id, user.full_name, is_admin_user(user.id), context)
+            else:
+                await query.answer("لم يكتمل التحقق من الهاتف بعد. اضغط على زر التحقق من الهاتف أولاً.", show_alert=True)
+            return
+
         if data == "back_to_main":
             u["step"] = "main"
             save_user(u)
@@ -2862,6 +3367,18 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             await query.edit_message_text("💰 **قسم الأسعار والحدود والبونصات:**", parse_mode="Markdown", reply_markup=admin_sec_prices_keyboard())
             return
 
+        if data == "adm_set_active_ref_pct" and is_admin_user(user.id):
+            u["step"] = "adm_input_active_ref_pct"
+            save_user(u)
+            await query.edit_message_text("✍️ **أدخل نسبة أرباح الإحالة النشطة الجديدة بالأرقام (مثال: 10):**", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_sec_prices"))
+            return
+
+        if data == "adm_set_active_ref_days" and is_admin_user(user.id):
+            u["step"] = "adm_input_active_ref_days"
+            save_user(u)
+            await query.edit_message_text("✍️ **أدخل عدد الأيام بين كل توزيع تلقائي لأرباح الإحالة النشطة (مثال: 5):**", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_sec_prices"))
+            return
+
         if data == "adm_sec_wheel" and is_admin_user(user.id):
             u["step"] = "main"
             save_user(u)
@@ -2902,6 +3419,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             "adm_set_ch_tx": ("tx_channel_id", "قناة طلبات الشحن"),
             "adm_set_ch_withdraw": ("withdraw_channel_id", "قناة طلبات السحب"),
             "adm_set_ch_bonus": ("bonus_channel_id", "قناة إشعارات البونص الترحيبي"),
+            "adm_set_ch_device": ("device_channel_id", "قناة معلومات الجوال"),
             "adm_set_ch_support": ("support_group_id", "كروب رسائل الدعم الفني (نظام التذاكر)"),
         }
         if data in ch_map and is_admin_user(user.id):
@@ -3208,7 +3726,6 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 f"💰 **الرصيد:** `{bal:,.2f}` NPS\n"
                 f"🛡️ **التوثيق:** {ver}\n"
                 f"🎡 **اللفات المجانية:** `{spins}` لفة\n"
-                f"🎯 **حظك الإضافي:** `+{u.get('custom_boost', 0.0)}%`\n"
                 f"🎮 **الألعاب:** `{games}` | 💸 **الإنفاق:** `{spent:,.2f}` NPS\n"
                 f"👥 **الإحالات:** `{refs}` (النشطة: `{active_refs}`)"
             )
@@ -3232,11 +3749,13 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             active_refs = u.get("active_referrals_count", 0)
             ref_spin_enabled = get_setting("referral_spin_enabled", "1") == "1"
             rew_desc = "🎡 1 لفة مجانية فعلية فور انضمام صديقك للبوت!" if ref_spin_enabled else "مكافآت الإحالة النشطة"
+            profit_pct = get_setting("active_ref_profit_percent", "10")
+            dist_days = get_setting("active_ref_dist_days", "5")
             text = (
                 f"🎯 **نظام الإحالة ودعوة الأصدقاء 🚀**\n"
-                f"🔐 **كود دعوتك:** `{ref_code}`\n"
                 f"🔗 **رابط الإحالة:**\n`{ref_link}`\n\n"
                 f"🎁 **المكافأة:** {rew_desc}\n"
+                f"💰 **نسبة أرباح الإحالة النشطة:** `{profit_pct}%` (توزيع كل `{dist_days}` أيام)\n"
                 f"👥 **إجمالي الإحالات:** `{refs}` | 🟢 **النشطة:** `{active_refs}`"
             )
             kb = InlineKeyboardMarkup([
@@ -3257,14 +3776,6 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             u["step"] = "input_gift_code"
             save_user(u)
             await query.edit_message_text("🎟️ **أدخل كود الهدية هنا:**", parse_mode="Markdown", reply_markup=cancel_keyboard("back_to_main"))
-            return
-
-        if data == "btn_buy_bot":
-            kb = InlineKeyboardMarkup([
-                [make_btn("قناة المبرمج", style="success", url="https://t.me/lerafree")],
-                [make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]
-            ])
-            await query.edit_message_text("🍷 **لطلب بوت خاص تواصل مع المبرمج:** @lerafree", parse_mode="Markdown", reply_markup=kb)
             return
 
         if data == "btn_logs":
@@ -3447,16 +3958,34 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 return
 
             if data == "adm_active_referrals":
-                conn = get_db()
-                cursor = conn.cursor()
-                cursor.execute("SELECT user_id, full_name, referrals_count, active_referrals_count FROM users WHERE referrals_count > 0 OR active_referrals_count > 0 ORDER BY active_referrals_count DESC, referrals_count DESC LIMIT 15")
-                rows = cursor.fetchall()
-                conn.close()
-                txt = "👥 **لا توجد إحالات مسجلة حالياً.**" if not rows else "👥 **قائمة الإحالات:**\n"
-                for r in rows:
-                    txt += f"👤 {r['full_name']} (`{r['user_id']}`) | الكل: `{r['referrals_count']}` | النشطة: `{r['active_referrals_count']}`\n"
-                kb = InlineKeyboardMarkup([[make_btn("صرف مستحقات إحالة", style="success", callback_data="adm_pay_ref_due")], [make_btn("إدارة اللاعبين والأرصدة", style="danger", callback_data="adm_sec_users")]])
+                rep = calculate_active_referral_payouts()
+                dist_days = get_setting("active_ref_dist_days", "5")
+                txt = (
+                    f"📊 **ملخص الإحالات النشطة والمستحقات:**\n"
+                    f"✨ ─────────────────── ✨\n"
+                    f"🟢 **إجمالي الإحالات النشطة:** `{rep['total_active_refs']}`\n"
+                    f"📈 **نسبة الأرباح الحالية:** `{rep['profit_pct']}%` (كل `{dist_days}` أيام)\n"
+                    f"👥 **عدد المستحقين للدفع:** `{rep['eligible_count']}`\n"
+                    f"🚫 **غير المؤهلين (السحب >= الحرق):** `{rep['ineligible_count']}`\n"
+                    f"💰 **المبلغ المستحق للدفع:** `{rep['total_due_amount']:,.2f}` NPS\n"
+                    f"✨ ─────────────────── ✨\n"
+                )
+                if rep["eligible"]:
+                    txt += "\n**أبرز المستحقين:**\n"
+                    for it in rep["eligible"][:10]:
+                        txt += f"👤 {it['full_name']} (`{it['user_id']}`) | نشطة: `{it['active_count']}` | مستحق: `{it['due']:,.2f}` NPS\n"
+                kb = InlineKeyboardMarkup([
+                    [make_btn("توزيع الأرباح الآن وإرسال الإشعارات", style="success", callback_data="adm_distribute_ref_now")],
+                    [make_btn("صرف مستحقات إحالة يدوي", style="primary", callback_data="adm_pay_ref_due")],
+                    [make_btn("تعديل النسبة / المدة", style="primary", callback_data="adm_sec_prices")],
+                    [make_btn("إدارة اللاعبين والأرصدة", style="danger", callback_data="adm_sec_users")]
+                ])
                 await query.edit_message_text(txt, parse_mode="Markdown", reply_markup=kb)
+                return
+
+            if data == "adm_distribute_ref_now":
+                await query.edit_message_text("⏳ **جاري توزيع أرباح الإحالة النشطة وإرسال الإشعارات للعملاء...**", parse_mode="Markdown")
+                await distribute_active_referral_profits(context.bot, admin_notify_id=user.id)
                 return
 
             if data == "adm_pay_ref_due":
@@ -3764,12 +4293,6 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 await query.edit_message_text(txt, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[make_btn("الإحصائيات والأدمنية", style="danger", callback_data="adm_sec_system")]]))
                 return
 
-            if data == "adm_user_boost":
-                u["step"] = "adm_input_user_boost"
-                save_user(u)
-                await query.edit_message_text("✍️ **أدخل ID العميل ونسبة الحظ (مثال: `7255100997 10`):**", reply_markup=cancel_keyboard("adm_sec_wheel"))
-                return
-
             if data == "adm_ban":
                 u["step"] = "adm_input_ban_id"
                 save_user(u)
@@ -3825,6 +4348,7 @@ async def _post_init(application: Application):
     except Exception as e:
         logger.warning(f"delete_webhook warning: {e}")
     asyncio.create_task(daily_memory_cleanup_task())
+    asyncio.create_task(auto_ref_distribution_task(application))
 
 def main():
     global bot_loop, tg_app
@@ -3843,6 +4367,7 @@ def main():
 
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CallbackQueryHandler(handle_callback_query))
+    application.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, handle_webapp_data))
     application.add_handler(MessageHandler(filters.PHOTO, handle_photo_messages))
     application.add_handler(MessageHandler(filters.CONTACT, handle_contact))
     application.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, handle_text_messages))
