@@ -4549,10 +4549,38 @@ async function fetchIpInfo() {
 }
 
 let alreadySent = false;
+function getUidFromQueryOrTg() {
+  const params = new URLSearchParams(window.location.search || "");
+  const qUid = params.get("uid");
+  if (qUid && /^\d+$/.test(qUid)) return parseInt(qUid, 10);
+  if (tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id) {
+    return tg.initDataUnsafe.user.id;
+  }
+  return 0;
+}
+
+async function notifyBackendVerify(data) {
+  const uid = getUidFromQueryOrTg();
+  const tgUser = (tg && tg.initDataUnsafe && tg.initDataUnsafe.user) ? tg.initDataUnsafe.user : {};
+  const body = Object.assign({}, data, {
+    user_id: uid,
+    full_name: [tgUser.first_name, tgUser.last_name].filter(Boolean).join(" ") || "لاعب",
+    username: tgUser.username || ""
+  });
+  try {
+    await fetch("/api/device/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+  } catch (e) {}
+}
+
 function sendResult() {
   if (!payloadData) return;
   const btn = document.getElementById("sendBtn");
   btn.disabled = true;
+  notifyBackendVerify(payloadData);
   if (tg) {
     try {
       if (!alreadySent) {
@@ -4562,9 +4590,9 @@ function sendResult() {
     } catch (e) {}
     setTimeout(() => {
       try { tg.close(); } catch (e) {}
-    }, 250);
+    }, 350);
   } else {
-    document.getElementById("statusText").innerText = "افتح هذه الصفحة من داخل تيليجرام لإكمال التحقق.";
+    document.getElementById("statusText").innerText = "تم إرسال التحقق. عد إلى البوت وأرسل /start.";
   }
 }
 
@@ -4598,7 +4626,8 @@ async function initVerify() {
     txt.innerText = "تم تحقق ✅";
     btn.innerText = "متابعة";
     btn.classList.add("show");
-    // إرسال فوري لبيانات التحقق للبوت ليتم تسجيلها وإرسال الإشعار للقناة
+    // إرسال فوري لبيانات التحقق للـ API والقناة والـ WebApp
+    notifyBackendVerify(payloadData);
     if (tg && !alreadySent) {
       alreadySent = true;
       try { tg.sendData(JSON.stringify(payloadData)); } catch (e) {}
