@@ -1330,20 +1330,45 @@ async def is_bot_admin_in_channel(bot, channel_id_or_username: str) -> bool:
         logger.warning(f"Bot status check in channel '{channel_id_or_username}' failed: {e}")
         return False
 
+async def send_to_channel_with_status(bot, setting_key: str, text: str, reply_markup=None, photo_file_id: str = None) -> tuple:
+    ch_raw = get_setting(setting_key, "").strip()
+    if not ch_raw:
+        return None, False, "لم يتم تحديد قناة لهذا القسم"
+    candidates = []
+    norm = _normalize_chat_target(ch_raw)
+    if norm is not None:
+        candidates.append(norm)
+    if ch_raw.lstrip("-").isdigit():
+        iv = int(ch_raw)
+        if iv not in candidates:
+            candidates.append(iv)
+        if iv > 0:
+            neg = int("-100" + str(iv))
+            if neg not in candidates:
+                candidates.append(neg)
+    if ch_raw not in candidates:
+        candidates.append(ch_raw)
+
+    last_err = "تعذر الوصول للقناة"
+    for target in candidates:
+        try:
+            if photo_file_id:
+                msg = await bot.send_photo(chat_id=target, photo=photo_file_id, caption=text, parse_mode="Markdown", reply_markup=reply_markup)
+            else:
+                msg = await bot.send_message(chat_id=target, text=text, parse_mode="Markdown", reply_markup=reply_markup)
+            # إذا كانت القناة خاصة وتم التحقق من معرفها الرقمي الصحيح، احفظه لتسريع الإرسال
+            if isinstance(target, int) and str(target) != ch_raw:
+                set_setting(setting_key, str(target))
+            return msg, True, "يعمل"
+        except Exception as e:
+            last_err = str(e)
+            logger.warning(f"send_to_channel {setting_key} target={target} failed: {e}")
+    logger.error(f"Error sending notice to {setting_key} ({ch_raw}): {last_err}")
+    return None, False, last_err
+
 async def send_to_channel(bot, setting_key: str, text: str, reply_markup=None, photo_file_id: str = None):
-    try:
-        ch_raw = get_setting(setting_key, "").strip()
-        if not ch_raw:
-            return None
-        ch_id = _normalize_chat_target(ch_raw)
-        if ch_id is None:
-            return None
-        if photo_file_id:
-            return await bot.send_photo(chat_id=ch_id, photo=photo_file_id, caption=text, parse_mode="Markdown", reply_markup=reply_markup)
-        return await bot.send_message(chat_id=ch_id, text=text, parse_mode="Markdown", reply_markup=reply_markup)
-    except Exception as e:
-        logger.error(f"Error sending notice to {setting_key}: {e}")
-        return None
+    msg, _, _ = await send_to_channel_with_status(bot, setting_key, text, reply_markup=reply_markup, photo_file_id=photo_file_id)
+    return msg
 
 
 def get_device_accounts_count(device_id: str, exclude_user_id: int = None) -> int:
@@ -1388,11 +1413,21 @@ def _normalize_chat_target(raw: str):
     if not raw:
         return None
     s = str(raw).strip()
+    if s.startswith("https://t.me/c/"):
+        parts = s.split("https://t.me/c/", 1)[1].split("/", 1)[0].strip()
+        if parts.isdigit():
+            return int("-100" + parts)
     if s.lstrip("-").isdigit():
-        return int(s)
-    if s.startswith("https://t.me/"):
-        s = "@" + s.split("https://t.me/", 1)[1].split("/", 1)[0].strip()
-    if not s.startswith("@"):
+        val = int(s)
+        if val > 0 and len(str(val)) >= 10:
+            return int("-100" + str(val))
+        return val
+    if s.startswith("https://t.me/") or s.startswith("http://t.me/"):
+        slug = re.sub(r'^https?://t\.me/', '', s).split("/", 1)[0].strip()
+        if slug.startswith("+"):
+            return None
+        s = "@" + slug.lstrip("@")
+    elif not s.startswith("@"):
         s = "@" + s
     return s
 
@@ -2046,6 +2081,7 @@ def admin_sec_channels_keyboard():
         [make_btn(f"اشعارات العجلة: {wheel_ch}", style="primary", callback_data="adm_set_ch_wheel")],
         [make_btn(f"قناة اشعارات الاكواد: {codes_ch}", style="success", callback_data="adm_set_ch_codes")],
         [make_btn(f"كروب الدعم (نظام التذاكر): {supp_grp}", style="success", callback_data="adm_set_ch_support")],
+        [make_btn("🧪 إرسال إشعارات تجريبية", style="success", callback_data="adm_test_channels_menu")],
         [make_btn("لوحة الإدارة العليا", style="danger", callback_data="open_admin_panel")]
     ])
 
@@ -2610,6 +2646,17 @@ async def resolve_channel_from_message(bot, message) -> tuple[str, str, str]:
         ch_link = f"https://t.me/{raw.lstrip('@')}"
         return raw, ch_title, ch_link
 
+    m_priv = re.search(r'(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/c/(\d+)(?:/\d+)?', raw)
+    if m_priv:
+        priv_id = int("-100" + m_priv.group(1))
+        chat_info = await bot.get_chat(priv_id)
+        ch_title = chat_info.title or "قناة خاصة"
+        try:
+            ch_link = await bot.export_chat_invite_link(chat_id=priv_id)
+        except Exception:
+            ch_link = getattr(chat_info, "invite_link", "") or ""
+        return str(chat_info.id), ch_title, ch_link
+
     if raw.lstrip("-").isdigit():
         chat_info = await bot.get_chat(int(raw))
         ch_title = chat_info.title or "قناة الاشتراك الإجباري"
@@ -2923,7 +2970,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
 
             add_log(user.id, f"تفعيل كود هدية {actual_code}", amt)
 
-            # إرسال إشعار استخدام الكود إلى قناة إشعارات الأكواد
+            # إرسال إشعار استخدام الكود إلى قناة إشعارات الأكواد (مع الرصيد الحالي والمتبقي للكود)
             uname_str = f"@{user.username}" if getattr(user, "username", None) else "لا يوجد"
             code_notify_msg = (
                 f"🎟️ **إشعار استخدام كود هدية:**\n"
@@ -2933,6 +2980,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                 f"🆔 **ايدي الحساب:** `{user.id}`\n"
                 f"🔑 **الكود:** `{actual_code}`\n"
                 f"🎁 **قيمة الكود:** `{amt:,.2f}` NPS\n"
+                f"💰 **رصيده الحالي:** `{bal_after:,.2f}` NPS\n"
                 f"🔢 **كم تبقى للكود:** `{remaining_uses}`\n"
                 f"📅 **الوقت:** `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`\n"
                 f"✨ ─────────────────── ✨"
@@ -3646,6 +3694,83 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 "📢 **إدارة قنوات البوت والإشعارات المخصصة:**\nكل قناة يصل إليها إشعارها المخصص فقط دون وصول الإشعارات للبوت:",
                 parse_mode="Markdown",
                 reply_markup=admin_sec_channels_keyboard()
+            )
+            return
+
+        if data == "adm_test_channels_menu" and is_admin_user(user.id):
+            test_items = [
+                ("entry_channel_id", "قناة الدخول"),
+                ("ref_channel_id", "قناة الإحالات"),
+                ("tx_channel_id", "قناة الشحن"),
+                ("withdraw_channel_id", "قناة السحب"),
+                ("bonus_channel_id", "قناة البونص"),
+                ("device_channel_id", "قناة الجوال"),
+                ("wheel_channel_id", "قناة العجلة"),
+                ("codes_channel_id", "قناة الأكواد"),
+                ("support_group_id", "كروب الدعم"),
+            ]
+            kb = []
+            row = []
+            for key, lbl in test_items:
+                ch_val = (get_setting(key, "") or "").strip()
+                status_icon = "✅" if ch_val else "⚠️"
+                row.append(make_btn(f"{status_icon} {lbl}", style="primary", callback_data=f"adm_test_ch_{key}"))
+                if len(row) == 2:
+                    kb.append(row)
+                    row = []
+            if row:
+                kb.append(row)
+            kb.append([make_btn("العودة لقنوات البوت", style="danger", callback_data="adm_sec_channels")])
+            await query.edit_message_text(
+                "🧪 **اختبار إرسال إشعارات تجريبية لقنوات البوت:**\nاختر أي قناة لإرسال إشعار تجريبي وفحص هل تعمل أم لا:",
+                parse_mode="Markdown",
+                reply_markup=InlineKeyboardMarkup(kb)
+            )
+            return
+
+        if data.startswith("adm_test_ch_") and is_admin_user(user.id):
+            key = data.replace("adm_test_ch_", "")
+            ch_val = (get_setting(key, "") or "").strip()
+            test_names = {
+                "entry_channel_id": "قناة إشعارات الدخول",
+                "ref_channel_id": "قناة إشعارات الإحالات",
+                "tx_channel_id": "قناة طلبات الشحن",
+                "withdraw_channel_id": "قناة طلبات السحب",
+                "bonus_channel_id": "قناة إشعارات البونص الترحيبي",
+                "device_channel_id": "قناة معلومات الجوال",
+                "wheel_channel_id": "قناة إشعارات العجلة",
+                "codes_channel_id": "قناة إشعارات الأكواد",
+                "support_group_id": "كروب الدعم الفني",
+            }
+            lbl = test_names.get(key, key)
+            if not ch_val:
+                await query.answer(f"⚠️ {lbl}: لا يعمل (القناة غير محددة)", show_alert=True)
+                return
+            sample_text = (
+                f"🧪 **إشعار تجريبي — {lbl}**\n"
+                f"✨ ─────────────────── ✨\n"
+                f"👤 **المستخدم:** {user.full_name} (`{user.id}`)\n"
+                f"💰 **الرصيد الحالي:** `{u.get('balance', 0.0):,.2f}` NPS\n"
+                f"🎟️ **مثال كود:** `TEST-CODE` | **المتبقي:** `1`\n"
+                f"📅 **الوقت:** `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`\n"
+                f"✨ ─────────────────── ✨"
+            )
+            msg, ok, err_msg = await send_to_channel_with_status(context.bot, key, sample_text)
+            if ok:
+                status_report = f"✅ **يعمل** — تم إرسال الإشعار التجريبي بنجاح إلى `{lbl}` (`{get_setting(key, ch_val)}`)."
+                alert_txt = f"✅ {lbl}: يعمل"
+            else:
+                status_report = f"❌ **لا يعمل** — فشل إرسال الإشعار التجريبي إلى `{lbl}` (`{ch_val}`).\nالسبب: `{err_msg}`"
+                alert_txt = f"❌ {lbl}: لا يعمل"
+            await query.answer(alert_txt, show_alert=False)
+            await query.edit_message_text(
+                status_report,
+                parse_mode="Markdown",
+                reply_markup=InlineKeyboardMarkup([
+                    [make_btn("🔄 إعادة الفحص", style="primary", callback_data=data)],
+                    [make_btn("🧪 قائمة قنوات الاختبار", style="success", callback_data="adm_test_channels_menu")],
+                    [make_btn("العودة لقنوات البوت", style="danger", callback_data="adm_sec_channels")]
+                ])
             )
             return
 
