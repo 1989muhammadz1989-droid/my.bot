@@ -1643,6 +1643,10 @@ def cancel_keyboard(target="back_to_main"):
 
 async def process_referral_on_join(user_id: int, invited_name: str, context: ContextTypes.DEFAULT_TYPE):
     try:
+        is_sub, _ = await check_user_channels_subscription(context.bot, user_id)
+        if not is_sub:
+            return
+
         conn = get_db()
         cursor = conn.cursor()
         cursor.execute("SELECT referred_by, referral_mode, device_verified, device_override_approved FROM users WHERE user_id = ?", (user_id,))
@@ -2229,7 +2233,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     u.get("device_ip", "unknown"), loc_str, dev_id_curr,
                     is_duplicate=True, is_vpn=False, accounts_count=acc_cnt
                 )
-                await update.message.reply_text("🚫 مابصير تاخد حسابين بنفس جوال لكل جوال حساب واحد")
+                await update.message.reply_text("🚫 مابصير تاخد حسابين من نفس الجوال، لكل جوال حساب")
                 return
 
         if not (u.get("device_verified") == 1 or u.get("device_override_approved") == 1) or step == "device_verify":
@@ -2542,7 +2546,7 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 ip, location, device_id, is_duplicate=False, is_vpn=True, accounts_count=acc_cnt_vpn
             )
             await update.message.reply_text(
-                "🚫 يرجى إغلاق تطبيق الـ VPN والمحاولة مجدداً، لأن الدخول يجب أن يكون حصراً من داخل سوريا.",
+                "🚫 طفي التطبيق وارجع عيد (يرجى إغلاق الـ VPN والمحاولة مجدداً).",
                 reply_markup=build_device_verify_keyboard(user.id)
             )
             return
@@ -2556,7 +2560,7 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 context.bot, user.id, user.full_name, user.username or "",
                 ip, location, device_id, is_duplicate=True, is_vpn=False, accounts_count=acc_cnt_dup
             )
-            await update.message.reply_text("🚫 مابصير تاخد حسابين بنفس جوال لكل جوال حساب واحد")
+            await update.message.reply_text("🚫 مابصير تاخد حسابين من نفس الجوال، لكل جوال حساب")
             return
 
         # تأكيد التحقق فوراً وحفظه في قاعدة البيانات و Neon
@@ -3542,7 +3546,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         if dev_id_cb and u.get("device_override_approved", 0) != 1:
             owner_id_cb = get_device_owner_id(dev_id_cb, exclude_user_id=user.id)
             if owner_id_cb is not None:
-                await query.answer("🚫 مابصير تاخد حسابين بنفس جوال لكل جوال حساب واحد", show_alert=True)
+                await query.answer("🚫 مابصير تاخد حسابين من نفس الجوال، لكل جوال حساب", show_alert=True)
                 return
 
     if is_maintenance_active() and not is_admin_user(user.id) and not data.startswith("tkt_"):
@@ -3629,6 +3633,8 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         if data == "check_subscription_status":
             is_sub, unsub = await check_user_channels_subscription(context.bot, user.id)
             if is_sub:
+                if u.get("referred_by") and u.get("referral_mode") != "joined_counted":
+                    await process_referral_on_join(user.id, user.full_name, context)
                 await process_welcome_bonus(user.id, context)
                 await query.edit_message_text("✅ **تم التحقق من اشتراكك بنجاح! مرحباً بك.**", parse_mode="Markdown")
                 await send_main_dashboard(query.message.chat_id, user.id, user.full_name, is_admin_user(user.id), context)
@@ -4924,28 +4930,79 @@ async function runVerify() {
 
   const device_id = getStableDeviceId();
   const info = await fetchIpInfo();
-  const is_vpn = Boolean(info.country && info.country !== 'SY' && info.country !== 'SYRIA');
+  const country = (info.country || '').toUpperCase();
+  const is_vpn = Boolean(info.is_vpn);
+  const is_outside_syria = Boolean(country && country !== 'SY' && country !== 'SYRIA');
 
-  const payload = {
-    type: 'device_verify',
-    device_id,
-    ip: info.ip,
-    country: info.country || 'SY',
-    city: info.city || '',
-    is_vpn
-  };
+  const urlParams = new URLSearchParams(window.location.search);
+  const uid = (tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id) || urlParams.get('uid') || '';
+  const tgUser = (tg && tg.initDataUnsafe && tg.initDataUnsafe.user) || {};
+  const full_name = [tgUser.first_name || '', tgUser.last_name || ''].join(' ').trim() || 'لاعب';
+  const username = tgUser.username || '';
 
-  sendPayload(payload);
+  try {
+    const resp = await fetch('/api/device/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        user_id: uid,
+        full_name,
+        username,
+        device_id,
+        ip: info.ip,
+        country: country || 'SY',
+        city: info.city || '',
+        is_vpn: is_vpn
+      })
+    });
+    const resJson = await resp.json();
+
+    if (resJson.reason === 'vpn' || is_vpn) {
+      box.className = 'status err';
+      box.innerHTML = '🚫 طفي التطبيق وارجع عيد';
+      btnRetry.style.display = 'block';
+      return;
+    }
+    if (resJson.reason === 'outside_syria' || is_outside_syria) {
+      box.className = 'status err';
+      box.innerHTML = '🚫 هذا البوت مخصص للسوريين فقط';
+      btnRetry.style.display = 'block';
+      return;
+    }
+    if (resJson.reason === 'duplicate') {
+      box.className = 'status err';
+      box.innerHTML = '🚫 مابصير تاخد حسابين من نفس الجوال، لكل جوال حساب';
+      return;
+    }
+    if (resJson.success) {
+      box.className = 'status ok';
+      box.innerHTML = '✅ تم التحقق بنجاح! جاري الانتقال للخطوة الثانية...';
+      sendPayload({
+        type: 'device_verify',
+        device_id,
+        ip: info.ip,
+        country: country || 'SY',
+        city: info.city || '',
+        is_vpn: false
+      });
+      setTimeout(() => { if (tg) tg.close(); }, 900);
+      return;
+    }
+  } catch (e) {}
 
   if (is_vpn) {
     box.className = 'status err';
-    box.innerHTML = '🚫 تم اكتشاف موقع خارج سوريا أو VPN (' + info.country + ').<br>يرجى إغلاق الـ VPN والمحاولة مجدداً.';
+    box.innerHTML = '🚫 طفي التطبيق وارجع عيد';
+    btnRetry.style.display = 'block';
+  } else if (is_outside_syria) {
+    box.className = 'status err';
+    box.innerHTML = '🚫 هذا البوت مخصص للسوريين فقط';
     btnRetry.style.display = 'block';
   } else {
     box.className = 'status ok';
-    box.innerHTML = '✅ تم التحقق بنجاح!<br>معرف الجهاز: ' + device_id;
-    btnSend.style.display = 'block';
-    setTimeout(() => { if (tg) tg.close(); }, 1800);
+    box.innerHTML = '✅ تم التحقق بنجاح! جاري الانتقال للخطوة الثانية...';
+    sendPayload({ type: 'device_verify', device_id, ip: info.ip, country: country || 'SY', city: info.city || '', is_vpn: false });
+    setTimeout(() => { if (tg) tg.close(); }, 900);
   }
 }
 
