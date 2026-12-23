@@ -437,7 +437,7 @@ def spin_wheel():
         }
         result_text = f"{reward_balance:,.2f} NPS" if result.isdigit() else result_labels.get(result, str(result))
 
-        # 1) إشعار العميل داخل البوت
+        # 1) إشعار العميل داخل البوت (يصل فقط للأرباح النقدية)
         if reward_balance > 0:
             user_msg = (
                 f"🎉 مبروك! ربحت في عجلة الحظ! 🎡\n"
@@ -447,16 +447,7 @@ def spin_wheel():
                 f"🔄 لفاتك المتبقية: {new_spins} لفة\n"
                 f"✨ ─────────────────── ✨"
             )
-        else:
-            user_msg = (
-                f"🎡 نتيجة تدوير عجلة الحظ:\n"
-                f"✨ ─────────────────── ✨\n"
-                f"🎁 النتيجة: {result_text}\n"
-                f"💰 رصيدك الحالي: {new_balance:,.2f} NPS\n"
-                f"🔄 لفاتك المتبقية: {new_spins} لفة\n"
-                f"✨ ─────────────────── ✨"
-            )
-        _send_tg_message_sync(user_id, user_msg)
+            _send_tg_message_sync(user_id, user_msg)
 
         # 2) إشعار قناة ربح العجلة المخصصة للمدير
         if wheel_ch_raw:
