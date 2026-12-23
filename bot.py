@@ -2049,6 +2049,7 @@ def admin_sec_users_keyboard():
         [make_btn("تفاصيل عميل كاملة", style="primary", callback_data="adm_user_info"),
          make_btn("سجل ونقاط اللاعبين", style="primary", callback_data="adm_players_log")],
         [make_btn("الإحالات النشطة والمستحقات", style="primary", callback_data="adm_active_referrals")],
+        [make_btn("تصفير كامل الأرصدة إلى 50 ليرة", style="danger", callback_data="adm_reset_all_bal_confirm")],
         [make_btn("حظر مستخدم", style="danger", callback_data="adm_ban"),
          make_btn("فك الحظر", style="success", callback_data="adm_unban")],
         [make_btn("لوحة الإدارة العليا", style="danger", callback_data="open_admin_panel")]
@@ -4645,6 +4646,46 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 u["step"] = "adm_input_sub_bal"
                 save_user(u)
                 await query.edit_message_text("✍️ **أدخل ID العميل والمبلغ للخصم (مثال: `7255100997 50`):**", parse_mode="Markdown", reply_markup=cancel_keyboard("adm_sec_users"))
+                return
+
+            if data == "adm_reset_all_bal_confirm":
+                kb = InlineKeyboardMarkup([
+                    [make_btn("نعم، تصفير جميع الأرصدة إلى 50 ليرة", style="danger", callback_data="adm_reset_all_bal_execute")],
+                    [make_btn("إلغاء والعودة", style="primary", callback_data="adm_sec_users")]
+                ])
+                await query.edit_message_text(
+                    "⚠️ **تحذير خطير!**\n\nهل أنت متأكد من تصفير **كامل أرصدة جميع اللاعبين** وإرجاعها جميعاً إلى **`50.00` ليرة (NPS)**؟\nلا يمكن التراجع عن هذه العملية بعد تنفيذها.",
+                    parse_mode="Markdown",
+                    reply_markup=kb
+                )
+                return
+
+            if data == "adm_reset_all_bal_execute":
+                conn = get_db()
+                cursor = conn.cursor()
+                cursor.execute("UPDATE users SET balance = 50.0, updated_at = CURRENT_TIMESTAMP")
+                updated_count = cursor.rowcount
+                conn.commit()
+                conn.close()
+                if USE_NEON:
+                    def _sync_reset_all():
+                        try:
+                            nconn = get_neon_conn()
+                            if nconn:
+                                ncur = nconn.cursor()
+                                ncur.execute("UPDATE users_sync SET balance = 50.0, updated_at = CURRENT_TIMESTAMP")
+                                nconn.commit()
+                                ncur.close()
+                                nconn.close()
+                        except Exception as ne:
+                            logger.warning(f"Neon reset all balances sync failed: {ne}")
+                    threading.Thread(target=_sync_reset_all, daemon=True).start()
+                add_log(user.id, f"تصفير كامل أرصدة اللاعبين إلى 50 ليرة ({updated_count} لاعب)", 50.0)
+                await query.edit_message_text(
+                    f"✅ **تم تصفير كامل أرصدة اللاعبين بنجاح!**\n👥 **عدد الحسابات المحدثة:** `{updated_count}` لاعب\n💰 **الرصيد الجديد لكل لاعب:** `50.00` ليرة (NPS)",
+                    parse_mode="Markdown",
+                    reply_markup=InlineKeyboardMarkup([[make_btn("إدارة اللاعبين والأرصدة", style="primary", callback_data="adm_sec_users")]])
+                )
                 return
 
             if data == "adm_batch_codes":
