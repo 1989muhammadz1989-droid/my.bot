@@ -112,6 +112,21 @@ def is_rate_limited(user_id: int) -> bool:
 
 SUPPORT_ACTIVE_REPLIERS = {}  # {admin_id: {"ticket_id": int, "user_id": int, "group_msg_id": int}}
 
+def _is_same_support_group(chat_id, supp_group_id: str) -> bool:
+    """مقارنة مرنة لمعرف كروب الدعم (سواء كان رقمياً مع/بدون -100 أو معرف @username)."""
+    if not supp_group_id:
+        return False
+    c_str = str(chat_id).strip()
+    s_str = str(supp_group_id).strip()
+    if c_str == s_str:
+        return True
+    # إزالة -100 للمقارنة في حال ترقية الكروب إلى Supergroup
+    c_clean = c_str.replace("-100", "").lstrip("-")
+    s_clean = s_str.replace("-100", "").lstrip("-")
+    if c_clean.isdigit() and s_clean.isdigit() and c_clean == s_clean:
+        return True
+    return False
+
 async def daily_memory_cleanup_task():
     """
     تفريغ الذاكرة المؤقتة والبيانات غير اللازمة يومياً (كل 24 ساعة) لمنع امتلاء ذاكرة Render.
@@ -798,6 +813,7 @@ def init_db():
         ('bonus_channel_id', ''),
         ('device_channel_id', '@mobailegoldn'),
         ('wheel_channel_id', ''),
+        ('codes_channel_id', ''),
         ('support_group_id', ''),
         ('wheel_prob_luck', '25'),
         ('wheel_prob_5', '20'),
@@ -2017,6 +2033,7 @@ def admin_sec_channels_keyboard():
     bonus_ch = get_setting("bonus_channel_id", "") or "غير محددة"
     device_ch = get_setting("device_channel_id", "@mobailegoldn") or "@mobailegoldn"
     wheel_ch = get_setting("wheel_channel_id", "") or "غير محددة"
+    codes_ch = get_setting("codes_channel_id", "") or "غير محددة"
     supp_grp = get_setting("support_group_id", "") or "غير محددة"
     return InlineKeyboardMarkup([
         [make_btn("قنوات الاشتراك الإجباري", style="primary", callback_data="adm_channels_menu")],
@@ -2027,6 +2044,7 @@ def admin_sec_channels_keyboard():
         [make_btn(f"قناة البونص الترحيبي: {bonus_ch}", style="primary", callback_data="adm_set_ch_bonus")],
         [make_btn(f"قناة معلومات الجوال: {device_ch}", style="danger", callback_data="adm_set_ch_device")],
         [make_btn(f"اشعارات العجلة: {wheel_ch}", style="primary", callback_data="adm_set_ch_wheel")],
+        [make_btn(f"قناة اشعارات الاكواد: {codes_ch}", style="success", callback_data="adm_set_ch_codes")],
         [make_btn(f"كروب الدعم (نظام التذاكر): {supp_grp}", style="success", callback_data="adm_set_ch_support")],
         [make_btn("لوحة الإدارة العليا", style="danger", callback_data="open_admin_panel")]
     ])
@@ -2295,24 +2313,26 @@ async def handle_photo_messages(update: Update, context: ContextTypes.DEFAULT_TY
         chat = update.effective_chat
         message = update.message
         supp_group_id = get_setting("support_group_id", "").strip()
-        if supp_group_id and str(chat.id) == supp_group_id and user.id in SUPPORT_ACTIVE_REPLIERS:
-            active_info = SUPPORT_ACTIVE_REPLIERS[user.id]
-            tkt_id = active_info["ticket_id"]
-            target_uid = active_info["user_id"]
-            photo_file_id = message.photo[-1].file_id
-            caption = message.caption or ""
-            try:
-                await context.bot.send_photo(
-                    chat_id=int(target_uid),
-                    photo=photo_file_id,
-                    caption=f"💬 **رد من الإدارة:**\n\n{caption}" if caption else "💬 **رد من الإدارة:**",
-                    parse_mode="Markdown"
-                )
-                SUPPORT_ACTIVE_REPLIERS.pop(user.id, None)
-                await message.reply_text(f"✅ تم إرسال رد الإدارة (صورة) للعميل بنجاح (تذكرة #{tkt_id}).")
-            except Exception:
-                await message.reply_text("❌ تعذر إرسال الصورة للعميل.")
-            return
+        if chat.type in ("group", "supergroup") and (_is_same_support_group(chat.id, supp_group_id) or user.id in SUPPORT_ACTIVE_REPLIERS):
+            if user.id in SUPPORT_ACTIVE_REPLIERS:
+                active_info = SUPPORT_ACTIVE_REPLIERS[user.id]
+                tkt_id = active_info["ticket_id"]
+                target_uid = active_info["user_id"]
+                photo_file_id = message.photo[-1].file_id
+                caption = message.caption or ""
+                try:
+                    await context.bot.send_photo(
+                        chat_id=int(target_uid),
+                        photo=photo_file_id,
+                        caption=f"💬 **رد من الإدارة:**\n\n{caption}" if caption else "💬 **رد من الإدارة:**",
+                        parse_mode="Markdown"
+                    )
+                    SUPPORT_ACTIVE_REPLIERS.pop(user.id, None)
+                    await message.reply_text(f"✅ تم إرسال رد الإدارة (صورة) للعميل بنجاح (تذكرة #{tkt_id}).")
+                except Exception as send_e:
+                    logger.error(f"Support photo reply failed: {send_e}")
+                    await message.reply_text("❌ تعذر إرسال الصورة للعميل.")
+                return
         if is_rate_limited(user.id):
             return
 
@@ -2611,8 +2631,9 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
         message = update.message
         text = message.text.strip() if message.text else ""
 
+        # معالجة ردود الأدمنية في كروب الدعم أولاً قبل أي شروط أخرى
         supp_group_id = get_setting("support_group_id", "").strip()
-        if supp_group_id and str(chat.id) == supp_group_id:
+        if chat.type in ("group", "supergroup") and (_is_same_support_group(chat.id, supp_group_id) or user.id in SUPPORT_ACTIVE_REPLIERS):
             active_info = SUPPORT_ACTIVE_REPLIERS.get(user.id)
             if active_info:
                 tkt_id = active_info["ticket_id"]
@@ -2631,7 +2652,8 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                         )
                         SUPPORT_ACTIVE_REPLIERS.pop(user.id, None)
                         await message.reply_text(f"✅ تم إرسال رد الإدارة للعميل بنجاح (تذكرة #{tkt_id}).")
-                    except Exception:
+                    except Exception as send_e:
+                        logger.error(f"Support text reply failed: {send_e}")
                         await message.reply_text("❌ تعذر إرسال الرد للعميل.")
                     return
                 else:
@@ -2864,7 +2886,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                 await message.reply_text("❌ الكود غير صحيح أو منتهي الاستخدام.", reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]]))
                 return
 
-            bal_before = u.get("balance", 0.0)
+            bal_before = float(u.get("balance", 0.0))
             amt = float(g["amount"])
             bal_after = bal_before + amt
 
@@ -2872,11 +2894,13 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
             u["step"] = "main"
             save_user(u)
 
-            new_uses = g["uses_left"] - 1
+            new_uses = int(g["uses_left"]) - 1
             if new_uses <= 0:
                 cursor.execute("DELETE FROM gift_codes WHERE code = ?", (text,))
+                remaining_uses = 0
             else:
                 cursor.execute("UPDATE gift_codes SET uses_left = ? WHERE code = ?", (new_uses, text))
+                remaining_uses = new_uses
 
             cursor.execute("INSERT OR REPLACE INTO code_restrictions (user_id, last_used) VALUES (?, ?)", (user.id, now_ts))
             conn.commit()
@@ -2884,6 +2908,24 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
             sync_table_to_neon("gift_codes")
 
             add_log(user.id, f"تفعيل كود هدية {text}", amt)
+
+            # إرسال إشعار استخدام الكود إلى قناة إشعارات الأكواد
+            uname_str = f"@{user.username}" if getattr(user, "username", None) else "لا يوجد"
+            code_notify_msg = (
+                f"🎟️ **إشعار استخدام كود هدية:**\n"
+                f"✨ ─────────────────── ✨\n"
+                f"👤 **المستخدم:** {user.full_name} ({uname_str})\n"
+                f"🆔 **ايدي الحساب:** `{user.id}`\n"
+                f"🔑 **الكود:** `{text}`\n"
+                f"🎁 **قيمة الكود:** `{amt:,.2f}` NPS\n"
+                f"💵 **الرصيد قبل:** `{bal_before:,.2f}` NPS\n"
+                f"💰 **الرصيد بعد:** `{bal_after:,.2f}` NPS\n"
+                f"🔢 **المتبقي من الكود (لم يُستخدم):** `{remaining_uses}`\n"
+                f"📅 **الوقت:** `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`\n"
+                f"✨ ─────────────────── ✨"
+            )
+            await send_to_channel(context.bot, "codes_channel_id", code_notify_msg)
+
             await message.reply_text(f"🎉 تم تفعيل الكود بنجاح وإضافة `{amt}` NPS لرصيدك!", reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]]))
             return
 
@@ -3434,7 +3476,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         await query.answer("❌ حسابك محظور.", show_alert=True)
         return
 
-    if not (DEFAULT_ADMIN_ID and user.id == DEFAULT_ADMIN_ID) and not data.startswith("allow_dev_"):
+    if not (DEFAULT_ADMIN_ID and user.id == DEFAULT_ADMIN_ID) and not data.startswith("allow_dev_") and not data.startswith("tkt_"):
         dev_id_cb = (u.get("device_id") or "").strip()
         if dev_id_cb and u.get("device_override_approved", 0) != 1:
             owner_id_cb = get_device_owner_id(dev_id_cb, exclude_user_id=user.id)
@@ -3442,7 +3484,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 await query.answer("🚫 مابصير تاخد حسابين بنفس جوال لكل جوال حساب واحد", show_alert=True)
                 return
 
-    if is_maintenance_active() and not is_admin_user(user.id):
+    if is_maintenance_active() and not is_admin_user(user.id) and not data.startswith("tkt_"):
         await query.answer("🛠️ السيرفر في حالة صيانة حالياً.", show_alert=True)
         return
 
@@ -3602,6 +3644,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             "adm_set_ch_bonus": ("bonus_channel_id", "قناة إشعارات البونص الترحيبي"),
             "adm_set_ch_device": ("device_channel_id", "قناة معلومات الجوال"),
             "adm_set_ch_wheel": ("wheel_channel_id", "قناة اشعارات العجلة"),
+            "adm_set_ch_codes": ("codes_channel_id", "قناة اشعارات الاكواد"),
             "adm_set_ch_support": ("support_group_id", "كروب رسائل الدعم الفني (نظام التذاكر)"),
         }
         if data in ch_map and is_admin_user(user.id):
@@ -3639,6 +3682,10 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             if not tkt_row or tkt_row["status"] != "open":
                 await query.answer("⚠️ هذه التذكرة مغلقة بالفعل.", show_alert=True)
                 return
+
+            # تحديث معرف الكروب تلقائياً إن كان مختلفاً لضمان تطابق الرسائل
+            if not _is_same_support_group(query.message.chat_id, get_setting("support_group_id", "")):
+                set_setting("support_group_id", str(query.message.chat_id))
 
             SUPPORT_ACTIVE_REPLIERS[user.id] = {
                 "ticket_id": tkt_id,
@@ -4682,184 +4729,134 @@ function getDeviceFingerprint() {
 }
 
 async function fetchWithTimeout(url, timeoutMs = 4000) {
-  const controller = new AbortController();
-  const id = setTimeout(() => controller.abort(), timeoutMs);
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { cache: "no-store", signal: controller.signal });
-    clearTimeout(id);
-    return res;
+    const r = await fetch(url, { signal: ctrl.signal });
+    clearTimeout(t);
+    return await r.json();
   } catch (e) {
-    clearTimeout(id);
-    throw e;
+    clearTimeout(t);
+    return null;
   }
 }
 
-async function fetchIpInfo() {
-  const apis = [
-    { url: "https://ipwho.is/", type: "ipwho" },
-    { url: "https://ipapi.co/json/", type: "ipapi" },
-    { url: "https://get.geojs.io/v1/ip/geo.json", type: "geojs" }
-  ];
-  for (const api of apis) {
-    try {
-      const res = await fetchWithTimeout(api.url, 3500);
-      if (!res.ok) continue;
-      const d = await res.json();
-      if (api.type === "ipwho" && d.success !== false) {
-        return {
-          ip: d.ip || "unknown",
-          country: (d.country_code || "").toUpperCase(),
-          city: d.city || "",
-          is_vpn: Boolean(d.security && (d.security.vpn || d.security.proxy || d.security.tor))
-        };
-      } else if (api.type === "ipapi") {
-        return {
-          ip: d.ip || "unknown",
-          country: (d.country_code || d.country || "").toUpperCase(),
-          city: d.city || "",
-          is_vpn: Boolean(d.proxy || d.vpn || d.hosting)
-        };
-      } else if (api.type === "geojs") {
-        return {
-          ip: d.ip || "unknown",
-          country: (d.country_code || "").toUpperCase(),
-          city: d.city || "",
-          is_vpn: false
-        };
-      }
-    } catch (e) {}
-  }
-  return { ip: "unknown", country: "SY", city: "سوريا", is_vpn: false };
-}
-
-let alreadySent = false;
-function getUidFromQueryOrTg() {
-  const params = new URLSearchParams(window.location.search || "");
-  const qUid = params.get("uid");
-  if (qUid && /^\d+$/.test(qUid)) return parseInt(qUid, 10);
-  if (tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id) {
-    return tg.initDataUnsafe.user.id;
-  }
-  return 0;
-}
-
-async function notifyBackendVerify(data) {
-  const uid = getUidFromQueryOrTg();
-  const tgUser = (tg && tg.initDataUnsafe && tg.initDataUnsafe.user) ? tg.initDataUnsafe.user : {};
-  const body = Object.assign({}, data, {
-    user_id: uid,
-    full_name: [tgUser.first_name, tgUser.last_name].filter(Boolean).join(" ") || "لاعب",
-    username: tgUser.username || ""
-  });
-  try {
-    await fetch("/api/device/verify", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body)
-    });
-  } catch (e) {}
-}
-
-function sendResult() {
-  if (!payloadData) return;
-  const btn = document.getElementById("sendBtn");
-  btn.disabled = true;
-  notifyBackendVerify(payloadData);
-  if (tg) {
-    try {
-      if (!alreadySent) {
-        alreadySent = true;
-        tg.sendData(JSON.stringify(payloadData));
-      }
-    } catch (e) {}
-    setTimeout(() => {
-      try { tg.close(); } catch (e) {}
-    }, 350);
-  } else {
-    document.getElementById("statusText").innerText = "تم إرسال التحقق. عد إلى البوت وأرسل /start.";
-  }
-}
-
-async function initVerify() {
-  const box = document.getElementById("statusBox");
-  const txt = document.getElementById("statusText");
+async function runCheck() {
+  const statusBox = document.getElementById("statusBox");
+  const statusText = document.getElementById("statusText");
   const loader = document.getElementById("loader");
-  const btn = document.getElementById("sendBtn");
+  const sendBtn = document.getElementById("sendBtn");
 
-  const device_id = getDeviceFingerprint();
-  const info = await fetchIpInfo();
+  const deviceId = getDeviceFingerprint();
+  let ip = "unknown";
+  let country = "";
+  let city = "";
+  let isVpn = false;
+
+  const d1 = await fetchWithTimeout("https://ipapi.co/json/", 4000);
+  if (d1 && d1.ip) {
+    ip = d1.ip;
+    country = (d1.country_code || d1.country || "").toUpperCase();
+    city = d1.city || "";
+  } else {
+    const d2 = await fetchWithTimeout("https://ipwho.is/", 4000);
+    if (d2 && d2.ip) {
+      ip = d2.ip;
+      country = (d2.country_code || "").toUpperCase();
+      city = d2.city || "";
+      if (d2.security && (d2.security.vpn || d2.security.proxy || d2.security.tor)) {
+        isVpn = true;
+      }
+    }
+  }
+
+  if (country && country !== "SY" && country !== "SYRIA") {
+    isVpn = true;
+  }
 
   payloadData = {
     type: "device_verify",
-    device_id: device_id,
-    ip: info.ip,
-    country: info.country,
-    city: info.city,
-    is_vpn: info.is_vpn
+    device_id: deviceId,
+    ip: ip,
+    country: country || "UNKNOWN",
+    city: city || "",
+    is_vpn: isVpn
   };
 
   loader.style.display = "none";
-
-  if (info.is_vpn || (info.country && info.country !== "SY" && info.country !== "SYRIA")) {
-    box.className = "status-box err";
-    txt.innerText = "قم باغلاق الvpn وحاول مجددا";
-    btn.innerText = "إرسال والعودة للبوت";
-    btn.classList.add("show");
+  if (isVpn) {
+    statusBox.className = "status-box err";
+    statusText.innerHTML = "⚠️ تم اكتشاف اتصال من خارج سوريا أو VPN (" + (country || "غير معروف") + ")<br>بصمة الجهاز: " + deviceId;
+    sendBtn.innerText = "إرسال النتيجة للبوت";
   } else {
-    box.className = "status-box ok";
-    txt.innerText = "تم تحقق ✅";
-    btn.innerText = "متابعة";
-    btn.classList.add("show");
-    // إرسال فوري لبيانات التحقق للـ API والقناة والـ WebApp
-    notifyBackendVerify(payloadData);
-    if (tg && !alreadySent) {
-      alreadySent = true;
-      try { tg.sendData(JSON.stringify(payloadData)); } catch (e) {}
-    }
+    statusBox.className = "status-box ok";
+    statusText.innerHTML = "✅ تم التحقق من الجهاز بنجاح!<br>الموقع: سوريا (" + (city || "SY") + ")<br>بصمة الجهاز: " + deviceId;
+    sendBtn.innerText = "تأكيد وإكمال الدخول للبوت";
+  }
+  sendBtn.className = "show";
+
+  // إرسال تلقائي فوري لمرة واحدة داخل تلغرام
+  setTimeout(() => { sendResult(); }, 600);
+}
+
+let sentOnce = false;
+function sendResult() {
+  if (!payloadData || sentOnce) return;
+  sentOnce = true;
+  const sendBtn = document.getElementById("sendBtn");
+  sendBtn.disabled = true;
+  sendBtn.innerText = "جارٍ الإرسال...";
+  if (tg && typeof tg.sendData === "function") {
+    tg.sendData(JSON.stringify(payloadData));
+    setTimeout(() => { try { tg.close(); } catch(e) {} }, 400);
+  } else {
+    document.getElementById("statusText").innerHTML += "<br><br>افتح هذه الصفحة من داخل بوت تلغرام لإكمال التحقق.";
   }
 }
 
-initVerify();
+runCheck();
 </script>
 </body>
 </html>
 """
         with open(html_path, "w", encoding="utf-8") as f:
             f.write(html_content)
-        logger.info("Created games/verify_device.html successfully for /play/verify_device.")
     except Exception as e:
-        logger.error(f"Failed to create games/verify_device.html: {e}")
+        logger.warning(f"Failed creating verify_device.html: {e}")
 
-def main():
+
+def run_bot():
+    global bot_loop, tg_app
+    if not acquire_single_instance_lock():
+        return
+
     ensure_verify_device_page()
 
-    global bot_loop, tg_app
+    bot_loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(bot_loop)
 
-    if not acquire_single_instance_lock():
-        sys.exit(0)
-
-    application = (
+    tg_app = (
         Application.builder()
         .token(BOT_TOKEN)
         .concurrent_updates(True)
+        .connection_pool_size(16)
+        .connect_timeout(20.0)
+        .read_timeout(20.0)
+        .write_timeout(20.0)
+        .pool_timeout(20.0)
         .post_init(_post_init)
         .build()
     )
-    tg_app = application
 
-    application.add_handler(CommandHandler("start", start_command))
-    application.add_handler(CallbackQueryHandler(handle_callback_query))
-    application.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, handle_webapp_data))
-    application.add_handler(MessageHandler(filters.PHOTO, handle_photo_messages))
-    application.add_handler(MessageHandler(filters.CONTACT, handle_contact))
-    application.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, handle_text_messages))
+    tg_app.add_handler(CommandHandler("start", start_command))
+    tg_app.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, handle_webapp_data))
+    tg_app.add_handler(MessageHandler(filters.CONTACT, handle_contact))
+    tg_app.add_handler(MessageHandler(filters.PHOTO, handle_photo_messages))
+    tg_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_messages))
+    tg_app.add_handler(CallbackQueryHandler(handle_callback_query))
 
-    logger.info("Golden Games Telegram Bot initialized successfully (Single Instance Mode)!")
-
-    loop = asyncio.get_event_loop()
-    bot_loop = loop
-
-    application.run_polling(drop_pending_updates=True, close_loop=False)
+    logger.info("Golden Games Telegram Bot 2026 started securely with Neon Sync & Single Instance Lock...")
+    tg_app.run_polling(drop_pending_updates=True)
 
 if __name__ == "__main__":
-    main()
+    run_bot()
