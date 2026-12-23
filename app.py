@@ -612,25 +612,8 @@ def api_device_verify():
 
     conn = get_db()
     cur = conn.cursor()
-    # ضمان وجود الأعمدة الإضافية في جدول users إذا لم تكن موجودة
-    cols = [r[1] for r in cur.execute("PRAGMA table_info(users)").fetchall()]
-    for cname, cdef in [
-        ("device_verified", "INTEGER DEFAULT 0"),
-        ("device_id", "TEXT"),
-        ("device_ip", "TEXT"),
-        ("device_country", "TEXT"),
-        ("device_city", "TEXT"),
-        ("device_override_approved", "INTEGER DEFAULT 0"),
-        ("is_verified", "INTEGER DEFAULT 0"),
-        ("step", "TEXT DEFAULT 'start'")
-    ]:
-        if cname not in cols:
-            try:
-                cur.execute(f"ALTER TABLE users ADD COLUMN {cname} {cdef}")
-            except Exception:
-                pass
 
-    cur.execute("SELECT user_id, full_name, device_override_approved FROM users WHERE user_id = ?", (user_id,))
+    cur.execute("SELECT user_id, full_name, device_override_approved, device_verified, device_id FROM users WHERE user_id = ?", (user_id,))
     existing = cur.fetchone()
     if existing:
         full_name = existing["full_name"] or full_name
@@ -641,7 +624,11 @@ def api_device_verify():
 
     targets = _get_device_channel_target()
 
-    if is_vpn or (country and country not in ("SY", "SYRIA")):
+    cur.execute("SELECT COUNT(DISTINCT user_id) FROM users WHERE device_id = ? AND device_verified = 1 AND user_id != ?", (device_id, user_id))
+    other_accounts = int(cur.fetchone()[0] or 0) if device_id else 0
+    accounts_count = other_accounts + 1
+
+    if is_vpn:
         cur.execute("""
             UPDATE users
             SET device_verified = 0, device_id = ?, device_ip = ?, device_country = ?, device_city = ?, step = 'device_verify', updated_at = CURRENT_TIMESTAMP
@@ -650,25 +637,21 @@ def api_device_verify():
         conn.commit()
         conn.close()
         msg = (
-            f"⚠️ محاولة تحقق مرفوضة (VPN / خارج سوريا):\n"
+            f"⚠️ تنبيه: شخص فات ومشغل VPN!\n"
             f"👤 الاسم: {full_name}\n"
             f"🔖 المعرف: {uname_str}\n"
             f"🆔 ايدي الحساب: {user_id}\n"
             f"📱 ايدي الجوال: {device_id}\n"
+            f"🔢 عدد حساباته: {accounts_count}\n"
             f"🌐 IP: {ip}\n"
             f"📍 الموقع: {location}"
         )
         for t in targets:
             if _send_tg_message_sync(t, msg):
                 break
-        return jsonify({"success": False, "reason": "vpn", "message": "يجب الاتصال من داخل سوريا وبدون VPN"}), 200
+        return jsonify({"success": False, "reason": "vpn", "message": "طفي التطبيق وارجع عيد"}), 200
 
-    dup = cur.execute(
-        "SELECT user_id FROM users WHERE device_id = ? AND device_verified = 1 AND user_id != ?",
-        (device_id, user_id)
-    ).fetchone()
-
-    if dup and override_ok != 1:
+    if country and country not in ("SY", "SYRIA"):
         cur.execute("""
             UPDATE users
             SET device_verified = 0, device_id = ?, device_ip = ?, device_country = ?, device_city = ?, step = 'device_verify', updated_at = CURRENT_TIMESTAMP
@@ -677,11 +660,35 @@ def api_device_verify():
         conn.commit()
         conn.close()
         msg = (
-            f"🚨 تنبيه: محاولة دخول من نفس الهاتف (حساب مكرر)!\n"
+            f"🌍 تنبيه: محاولة دخول من خارج سوريا!\n"
             f"👤 الاسم: {full_name}\n"
             f"🔖 المعرف: {uname_str}\n"
             f"🆔 ايدي الحساب: {user_id}\n"
             f"📱 ايدي الجوال: {device_id}\n"
+            f"🔢 عدد حساباته: {accounts_count}\n"
+            f"🌐 IP: {ip}\n"
+            f"📍 الموقع: {location}"
+        )
+        for t in targets:
+            if _send_tg_message_sync(t, msg):
+                break
+        return jsonify({"success": False, "reason": "outside_syria", "message": "هذا البوت مخصص للسوريين فقط"}), 200
+
+    if device_id and other_accounts > 0 and override_ok != 1:
+        cur.execute("""
+            UPDATE users
+            SET device_verified = 0, device_id = ?, device_ip = ?, device_country = ?, device_city = ?, step = 'device_verify', updated_at = CURRENT_TIMESTAMP
+            WHERE user_id = ?
+        """, (device_id, ip, country, city, user_id))
+        conn.commit()
+        conn.close()
+        msg = (
+            f"🚨 تنبيه: محاولة دخول من نفس الجوال (حساب مكرر)!\n"
+            f"👤 الاسم: {full_name}\n"
+            f"🔖 المعرف: {uname_str}\n"
+            f"🆔 ايدي الحساب: {user_id}\n"
+            f"📱 ايدي الجوال: {device_id}\n"
+            f"🔢 عدد حساباته: {accounts_count}\n"
             f"🌐 IP: {ip}\n"
             f"📍 الموقع: {location}"
         )
@@ -689,7 +696,7 @@ def api_device_verify():
         for t in targets:
             if _send_tg_message_sync(t, msg, reply_markup=kb):
                 break
-        return jsonify({"success": False, "reason": "duplicate", "message": "لا يمكن الدخول من نفس الهاتف"}), 200
+        return jsonify({"success": False, "reason": "duplicate", "message": "مابصير تاخد حسابين من نفس الجوال لكل جوال حساب"}), 200
 
     cur.execute("""
         UPDATE users
@@ -705,6 +712,7 @@ def api_device_verify():
         f"🔖 المعرف: {uname_str}\n"
         f"🆔 ايدي الحساب: {user_id}\n"
         f"📱 ايدي الجوال: {device_id}\n"
+        f"🔢 عدد حساباته: {accounts_count}\n"
         f"🌐 IP: {ip}\n"
         f"📍 الموقع: {location}"
     )
@@ -714,24 +722,24 @@ def api_device_verify():
             sent_channel = True
             break
 
-    # إشعار المستخدم داخل البوت بالانتقال للخطوة التالية
     _send_tg_message_sync(
         user_id,
-        "✅ تم التحقق من الهاتف بنجاح! أرسل /start أو اضغط تحقق من الاشتراك لإكمال الخطوة الأخيرة."
+        "✅ تم التحقق من الهاتف بنجاح! تم الانتقال للخطوة الثانية، أرسل /start أو اضغط تحقق من الاشتراك."
     )
 
-    return jsonify({"success": True, "verified": True, "channel_notified": sent_channel})
+    return jsonify({"success": True, "verified": True, "next_step": "channels", "channel_notified": sent_channel})
 
 # ----------------------------------------------------
 # 8. تشغيل البوت بالتوازي مع السيرفر
 # ----------------------------------------------------
 def start_bot_thread():
     """تشغيل بوت التليجرام في الخلفية لمنع تعارضه مع سيرفر Flask"""
-    bot_file = "bot-2.py" if os.path.exists("bot-2.py") else "bot.py"
-    if os.path.exists(bot_file):
-        logger.info(f"بدء تشغيل ملف البوت ({bot_file}) في مسار خلفي...")
-        python_cmd = sys.executable or "python"
-        os.system(f"{python_cmd} {bot_file}")
+    for candidate in ("bot-2.py", "bot.py", "bot (4) (18).py"):
+        if os.path.exists(candidate):
+            logger.info(f"بدء تشغيل ملف البوت ({candidate}) في مسار خلفي...")
+            python_cmd = sys.executable or "python"
+            os.system(f'"{python_cmd}" "{candidate}"')
+            return
 
 if os.environ.get("WERKZEUG_RUN_MAIN") == "true" or not app.debug:
     threading.Thread(target=start_bot_thread, daemon=True).start()
