@@ -2914,13 +2914,14 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
             code_notify_msg = (
                 f"🎟️ **إشعار استخدام كود هدية:**\n"
                 f"✨ ─────────────────── ✨\n"
-                f"👤 **المستخدم:** {user.full_name} ({uname_str})\n"
+                f"👤 **الاسم:** {user.full_name}\n"
+                f"🔖 **المعرف:** {uname_str}\n"
                 f"🆔 **ايدي الحساب:** `{user.id}`\n"
                 f"🔑 **الكود:** `{text}`\n"
                 f"🎁 **قيمة الكود:** `{amt:,.2f}` NPS\n"
                 f"💵 **الرصيد قبل:** `{bal_before:,.2f}` NPS\n"
                 f"💰 **الرصيد بعد:** `{bal_after:,.2f}` NPS\n"
-                f"🔢 **المتبقي من الكود (لم يُستخدم):** `{remaining_uses}`\n"
+                f"🔢 **كم تبقى للكود (لم يُستخدم):** `{remaining_uses}`\n"
                 f"📅 **الوقت:** `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`\n"
                 f"✨ ─────────────────── ✨"
             )
@@ -4651,25 +4652,24 @@ def ensure_verify_device_page():
     width: 100%;
     max-width: 400px;
     text-align: center;
-    box-shadow: 0 20px 40px rgba(0, 0, 0, 0.5);
+    box-shadow: 0 20px 40px rgba(0,0,0,0.45);
   }
   .icon { font-size: 52px; margin-bottom: 12px; }
-  h1 { font-size: 21px; color: #facc15; margin-bottom: 10px; }
-  p { font-size: 14px; color: #cbd5e1; line-height: 1.6; margin-bottom: 18px; }
-  .status-box {
-    background: rgba(15, 23, 42, 0.8);
+  h1 { font-size: 20px; color: #facc15; margin-bottom: 10px; }
+  p { font-size: 14px; color: #cbd5e1; line-height: 1.6; margin-bottom: 20px; }
+  .status {
+    padding: 12px;
     border-radius: 12px;
-    padding: 14px;
+    background: rgba(15, 23, 42, 0.7);
+    font-size: 14px;
     margin-bottom: 18px;
-    font-size: 13px;
-    color: #94a3b8;
     border: 1px solid rgba(148, 163, 184, 0.2);
   }
-  .status-box.ok { border-color: #22c55e; color: #86efac; }
-  .status-box.err { border-color: #ef4444; color: #fca5a5; }
-  .loader {
-    width: 34px; height: 34px;
-    border: 4px solid rgba(250, 204, 21, 0.2);
+  .status.ok { border-color: #22c55e; color: #4ade80; }
+  .status.err { border-color: #ef4444; color: #f87171; }
+  .spinner {
+    width: 32px; height: 32px;
+    border: 3px solid rgba(250, 204, 21, 0.2);
     border-top-color: #facc15;
     border-radius: 50%;
     animation: spin 0.9s linear infinite;
@@ -4681,182 +4681,176 @@ def ensure_verify_device_page():
     padding: 13px;
     border: none;
     border-radius: 12px;
-    background: linear-gradient(90deg, #eab308, #f59e0b);
-    color: #0f172a;
     font-size: 15px;
     font-weight: 700;
     cursor: pointer;
-    display: none;
+    background: linear-gradient(90deg, #eab308, #f59e0b);
+    color: #0f172a;
+    margin-top: 8px;
   }
-  button.show { display: block; }
-  button:disabled { opacity: 0.6; cursor: not-allowed; }
+  button.sec {
+    background: #334155;
+    color: #f8fafc;
+  }
 </style>
 </head>
 <body>
 <div class="card">
   <div class="icon">🛡️</div>
-  <h1>التحقق من الهاتف والموقع</h1>
-  <p>جارٍ فحص بصمة الجهاز والتأكد من الاتصال من داخل سوريا وبدون VPN...</p>
-  <div class="status-box" id="statusBox">
-    <div class="loader" id="loader"></div>
-    <div id="statusText">يتم التحقق...</div>
+  <h1>التحقق من الهاتف</h1>
+  <p>جاري فحص بصمة الجهاز والموقع الجغرافي للتأكد من عدم وجود VPN وأن الدخول من داخل سوريا.</p>
+  <div id="box" class="status">
+    <div class="spinner"></div>
+    <div id="msg">جاري الفحص...</div>
   </div>
-  <button id="sendBtn" onclick="sendResult()">متابعة</button>
+  <button id="btnRetry" style="display:none;" onclick="runVerify()">إعادة المحاولة</button>
+  <button id="btnSend" style="display:none;" onclick="finishAndClose()">تأكيد وإغلاق</button>
 </div>
 <script>
 const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
 if (tg) { tg.ready(); tg.expand(); }
 
-let payloadData = null;
+let lastPayload = null;
 
-function getDeviceFingerprint() {
-  const parts = [
-    navigator.userAgent || "",
-    navigator.language || "",
-    screen.width + "x" + screen.height + "x" + (screen.colorDepth || ""),
-    Intl.DateTimeFormat().resolvedOptions().timeZone || "",
-    navigator.hardwareConcurrency || "",
-    navigator.deviceMemory || "",
-    navigator.platform || ""
-  ];
-  const raw = parts.join("|");
-  let hash = 2166136261;
-  for (let i = 0; i < raw.length; i++) {
-    hash ^= raw.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return "DEV-" + (hash >>> 0).toString(16).toUpperCase() + "-" + raw.length;
-}
-
-async function fetchWithTimeout(url, timeoutMs = 4000) {
-  const ctrl = new AbortController();
-  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+function getStableDeviceId() {
   try {
-    const r = await fetch(url, { signal: ctrl.signal });
-    clearTimeout(t);
-    return await r.json();
-  } catch (e) {
-    clearTimeout(t);
-    return null;
+    let saved = localStorage.getItem('gg_device_id');
+    if (saved && saved.length > 6) return saved;
+  } catch (e) {}
+  const raw = [
+    navigator.userAgent || '',
+    navigator.language || '',
+    screen.width + 'x' + screen.height + 'x' + screen.colorDepth,
+    navigator.hardwareConcurrency || '',
+    navigator.platform || '',
+    Intl.DateTimeFormat().resolvedOptions().timeZone || ''
+  ].join('|');
+  let h1 = 0xdeadbeef ^ raw.length, h2 = 0x41c6ce57 ^ raw.length;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
   }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  const id = 'DEV-' + (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16).toUpperCase();
+  try { localStorage.setItem('gg_device_id', id); } catch (e) {}
+  return id;
 }
 
-async function runCheck() {
-  const statusBox = document.getElementById("statusBox");
-  const statusText = document.getElementById("statusText");
-  const loader = document.getElementById("loader");
-  const sendBtn = document.getElementById("sendBtn");
-
-  const deviceId = getDeviceFingerprint();
-  let ip = "unknown";
-  let country = "";
-  let city = "";
-  let isVpn = false;
-
-  const d1 = await fetchWithTimeout("https://ipapi.co/json/", 4000);
-  if (d1 && d1.ip) {
-    ip = d1.ip;
-    country = (d1.country_code || d1.country || "").toUpperCase();
-    city = d1.city || "";
-  } else {
-    const d2 = await fetchWithTimeout("https://ipwho.is/", 4000);
-    if (d2 && d2.ip) {
-      ip = d2.ip;
-      country = (d2.country_code || "").toUpperCase();
-      city = d2.city || "";
-      if (d2.security && (d2.security.vpn || d2.security.proxy || d2.security.tor)) {
-        isVpn = true;
-      }
+async function fetchIpInfo() {
+  const apis = [
+    async () => {
+      const r = await fetch('https://ipapi.co/json/', { cache: 'no-store' });
+      const d = await r.json();
+      return { ip: d.ip || 'unknown', country: (d.country_code || '').toUpperCase(), city: d.city || d.region || '' };
+    },
+    async () => {
+      const r = await fetch('https://ipwho.is/', { cache: 'no-store' });
+      const d = await r.json();
+      return { ip: d.ip || 'unknown', country: (d.country_code || '').toUpperCase(), city: d.city || d.region || '' };
     }
+  ];
+  for (const fn of apis) {
+    try {
+      const res = await fn();
+      if (res && res.ip && res.ip !== 'unknown') return res;
+    } catch (e) {}
   }
+  return { ip: 'unknown', country: 'SY', city: '' };
+}
 
-  if (country && country !== "SY" && country !== "SYRIA") {
-    isVpn = true;
+function sendPayload(payload) {
+  lastPayload = payload;
+  if (tg && typeof tg.sendData === 'function') {
+    try {
+      tg.sendData(JSON.stringify(payload));
+      return true;
+    } catch (e) {}
   }
+  return false;
+}
 
-  payloadData = {
-    type: "device_verify",
-    device_id: deviceId,
-    ip: ip,
-    country: country || "UNKNOWN",
-    city: city || "",
-    is_vpn: isVpn
+function finishAndClose() {
+  if (lastPayload) sendPayload(lastPayload);
+  if (tg) tg.close();
+}
+
+async function runVerify() {
+  const box = document.getElementById('box');
+  const btnRetry = document.getElementById('btnRetry');
+  const btnSend = document.getElementById('btnSend');
+  box.className = 'status';
+  box.innerHTML = '<div class="spinner"></div><div>جاري فحص الجهاز والموقع...</div>';
+  btnRetry.style.display = 'none';
+  btnSend.style.display = 'none';
+
+  const device_id = getStableDeviceId();
+  const info = await fetchIpInfo();
+  const is_vpn = Boolean(info.country && info.country !== 'SY' && info.country !== 'SYRIA');
+
+  const payload = {
+    type: 'device_verify',
+    device_id,
+    ip: info.ip,
+    country: info.country || 'SY',
+    city: info.city || '',
+    is_vpn
   };
 
-  loader.style.display = "none";
-  if (isVpn) {
-    statusBox.className = "status-box err";
-    statusText.innerHTML = "⚠️ تم اكتشاف اتصال من خارج سوريا أو VPN (" + (country || "غير معروف") + ")<br>بصمة الجهاز: " + deviceId;
-    sendBtn.innerText = "إرسال النتيجة للبوت";
-  } else {
-    statusBox.className = "status-box ok";
-    statusText.innerHTML = "✅ تم التحقق من الجهاز بنجاح!<br>الموقع: سوريا (" + (city || "SY") + ")<br>بصمة الجهاز: " + deviceId;
-    sendBtn.innerText = "تأكيد وإكمال الدخول للبوت";
-  }
-  sendBtn.className = "show";
+  sendPayload(payload);
 
-  // إرسال تلقائي فوري لمرة واحدة داخل تلغرام
-  setTimeout(() => { sendResult(); }, 600);
-}
-
-let sentOnce = false;
-function sendResult() {
-  if (!payloadData || sentOnce) return;
-  sentOnce = true;
-  const sendBtn = document.getElementById("sendBtn");
-  sendBtn.disabled = true;
-  sendBtn.innerText = "جارٍ الإرسال...";
-  if (tg && typeof tg.sendData === "function") {
-    tg.sendData(JSON.stringify(payloadData));
-    setTimeout(() => { try { tg.close(); } catch(e) {} }, 400);
+  if (is_vpn) {
+    box.className = 'status err';
+    box.innerHTML = '🚫 تم اكتشاف موقع خارج سوريا أو VPN (' + info.country + ').<br>يرجى إغلاق الـ VPN والمحاولة مجدداً.';
+    btnRetry.style.display = 'block';
   } else {
-    document.getElementById("statusText").innerHTML += "<br><br>افتح هذه الصفحة من داخل بوت تلغرام لإكمال التحقق.";
+    box.className = 'status ok';
+    box.innerHTML = '✅ تم التحقق بنجاح!<br>معرف الجهاز: ' + device_id;
+    btnSend.style.display = 'block';
+    setTimeout(() => { if (tg) tg.close(); }, 1800);
   }
 }
 
-runCheck();
+runVerify();
 </script>
 </body>
 </html>
 """
         with open(html_path, "w", encoding="utf-8") as f:
             f.write(html_content)
+        logger.info(f"Ensured device verification page at {html_path}")
     except Exception as e:
         logger.warning(f"Failed creating verify_device.html: {e}")
 
-
 def run_bot():
     global bot_loop, tg_app
+    ensure_verify_device_page()
     if not acquire_single_instance_lock():
         return
+    try:
+        bot_loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(bot_loop)
 
-    ensure_verify_device_page()
+        tg_app = (
+            Application.builder()
+            .token(BOT_TOKEN)
+            .concurrent_updates(True)
+            .post_init(_post_init)
+            .build()
+        )
+        tg_app.add_handler(CommandHandler("start", start_command))
+        tg_app.add_handler(CallbackQueryHandler(handle_callback_query))
+        tg_app.add_handler(MessageHandler(filters.CONTACT, handle_contact))
+        tg_app.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, handle_webapp_data))
+        tg_app.add_handler(MessageHandler(filters.PHOTO, handle_photo_messages))
+        tg_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_messages))
+        tg_app.add_handler(MessageHandler(filters.FORWARDED & ~filters.TEXT & ~filters.PHOTO, handle_text_messages))
 
-    bot_loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(bot_loop)
-
-    tg_app = (
-        Application.builder()
-        .token(BOT_TOKEN)
-        .concurrent_updates(True)
-        .connection_pool_size(16)
-        .connect_timeout(20.0)
-        .read_timeout(20.0)
-        .write_timeout(20.0)
-        .pool_timeout(20.0)
-        .post_init(_post_init)
-        .build()
-    )
-
-    tg_app.add_handler(CommandHandler("start", start_command))
-    tg_app.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, handle_webapp_data))
-    tg_app.add_handler(MessageHandler(filters.CONTACT, handle_contact))
-    tg_app.add_handler(MessageHandler(filters.PHOTO, handle_photo_messages))
-    tg_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_messages))
-    tg_app.add_handler(CallbackQueryHandler(handle_callback_query))
-
-    logger.info("Golden Games Telegram Bot 2026 started securely with Neon Sync & Single Instance Lock...")
-    tg_app.run_polling(drop_pending_updates=True)
+        logger.info("Starting Optimized Golden Games Bot (Single Instance + Daily Cleanup + Neon Sync + Device Verify)...")
+        tg_app.run_polling(drop_pending_updates=True)
+    except Exception as e:
+        logger.error(f"Bot error: {e}")
 
 if __name__ == "__main__":
     run_bot()
