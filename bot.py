@@ -1130,17 +1130,14 @@ async def notify_wheel_result_to_channel(bot, user_id: int, result_text: str):
         logger.warning(f"Failed to send wheel result to channel for {user_id}: {e}")
 
 async def notify_wheel_win(bot, user_id: int, win_amount: float):
-    """إرسال إشعار للعميل داخل البوت عند لف العجلة والربح مع المبلغ ورصيده الحالي، وإرساله لقناة إشعارات العجلة."""
+    """إرسال إشعار للعميل داخل البوت عند لف العجلة والربح بالمبلغ فقط، وإرساله لقناة إشعارات العجلة."""
     try:
-        u = get_user(user_id)
-        curr_bal = float(u.get("balance", 0.0)) if u else 0.0
         await bot.send_message(
             chat_id=user_id,
             text=(
                 f"🎉 **مبروك! ربحت في عجلة الحظ!** 🎡\n"
                 f"✨ ─────────────────── ✨\n"
                 f"🎁 **مبلغ الربح:** `{win_amount:,.2f}` NPS\n"
-                f"💰 **رصيدك الحالي:** `{curr_bal:,.2f}` NPS\n"
                 f"✨ ─────────────────── ✨"
             ),
             parse_mode="Markdown"
@@ -1335,8 +1332,11 @@ async def is_bot_admin_in_channel(bot, channel_id_or_username: str) -> bool:
 
 async def send_to_channel(bot, setting_key: str, text: str, reply_markup=None, photo_file_id: str = None):
     try:
-        ch_id = get_setting(setting_key, "").strip()
-        if not ch_id:
+        ch_raw = get_setting(setting_key, "").strip()
+        if not ch_raw:
+            return None
+        ch_id = _normalize_chat_target(ch_raw)
+        if ch_id is None:
             return None
         if photo_file_id:
             return await bot.send_photo(chat_id=ch_id, photo=photo_file_id, caption=text, parse_mode="Markdown", reply_markup=reply_markup)
@@ -2569,9 +2569,12 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def resolve_channel_from_message(bot, message) -> tuple[str, str, str]:
     chat_obj = None
     fwd_origin = getattr(message, "forward_origin", None)
-    if fwd_origin and getattr(fwd_origin, "chat", None):
-        chat_obj = fwd_origin.chat
-    elif getattr(message, "forward_from_chat", None):
+    if fwd_origin:
+        if getattr(fwd_origin, "chat", None):
+            chat_obj = fwd_origin.chat
+        elif getattr(fwd_origin, "sender_chat", None):
+            chat_obj = fwd_origin.sender_chat
+    if not chat_obj and getattr(message, "forward_from_chat", None):
         chat_obj = message.forward_from_chat
 
     if chat_obj:
@@ -2860,6 +2863,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
 
         if step == "input_gift_code":
             now_ts = int(time.time())
+            code_input = text.strip()
             conn = get_db()
             cursor = conn.cursor()
             cursor.execute("SELECT last_used FROM code_restrictions WHERE user_id = ?", (user.id,))
@@ -2876,38 +2880,48 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                 await message.reply_text(f"⚠️ **تقييد الأكواد:**\nيمكنك استخدام كود هدية واحد كل 6 ساعات فقط.\n⏱️ **المتبقي:** `{hrs}` ساعة و `{mins}` دقيقة.", reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]]))
                 return
 
-            cursor.execute("SELECT code, amount, uses_left FROM gift_codes WHERE code = ?", (text,))
+            cursor.execute("SELECT code, amount, uses_left FROM gift_codes WHERE UPPER(code) = UPPER(?)", (code_input,))
             g = cursor.fetchone()
 
-            if not g or g["uses_left"] <= 0:
+            if not g or int(g["uses_left"] or 0) <= 0:
                 u["step"] = "main"
                 save_user(u)
                 conn.close()
                 await message.reply_text("❌ الكود غير صحيح أو منتهي الاستخدام.", reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]]))
                 return
 
+            actual_code = g["code"]
             bal_before = float(u.get("balance", 0.0))
             amt = float(g["amount"])
             bal_after = bal_before + amt
 
-            u["balance"] = bal_after
-            u["step"] = "main"
-            save_user(u)
+            cursor.execute(
+                "UPDATE gift_codes SET uses_left = uses_left - 1 WHERE code = ? AND uses_left > 0",
+                (actual_code,)
+            )
+            if cursor.rowcount == 0:
+                u["step"] = "main"
+                save_user(u)
+                conn.close()
+                await message.reply_text("❌ الكود غير صحيح أو منتهي الاستخدام.", reply_markup=InlineKeyboardMarkup([[make_btn("القائمة الرئيسية", style="primary", callback_data="back_to_main")]]))
+                return
 
-            new_uses = int(g["uses_left"]) - 1
-            if new_uses <= 0:
-                cursor.execute("DELETE FROM gift_codes WHERE code = ?", (text,))
-                remaining_uses = 0
-            else:
-                cursor.execute("UPDATE gift_codes SET uses_left = ? WHERE code = ?", (new_uses, text))
-                remaining_uses = new_uses
+            cursor.execute("SELECT uses_left FROM gift_codes WHERE code = ?", (actual_code,))
+            rem_row = cursor.fetchone()
+            remaining_uses = max(0, int(rem_row["uses_left"] or 0)) if rem_row else 0
+            if remaining_uses <= 0:
+                cursor.execute("DELETE FROM gift_codes WHERE code = ?", (actual_code,))
 
             cursor.execute("INSERT OR REPLACE INTO code_restrictions (user_id, last_used) VALUES (?, ?)", (user.id, now_ts))
             conn.commit()
             conn.close()
             sync_table_to_neon("gift_codes")
 
-            add_log(user.id, f"تفعيل كود هدية {text}", amt)
+            u["balance"] = bal_after
+            u["step"] = "main"
+            save_user(u)
+
+            add_log(user.id, f"تفعيل كود هدية {actual_code}", amt)
 
             # إرسال إشعار استخدام الكود إلى قناة إشعارات الأكواد
             uname_str = f"@{user.username}" if getattr(user, "username", None) else "لا يوجد"
@@ -2917,11 +2931,9 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                 f"👤 **الاسم:** {user.full_name}\n"
                 f"🔖 **المعرف:** {uname_str}\n"
                 f"🆔 **ايدي الحساب:** `{user.id}`\n"
-                f"🔑 **الكود:** `{text}`\n"
+                f"🔑 **الكود:** `{actual_code}`\n"
                 f"🎁 **قيمة الكود:** `{amt:,.2f}` NPS\n"
-                f"💵 **الرصيد قبل:** `{bal_before:,.2f}` NPS\n"
-                f"💰 **الرصيد بعد:** `{bal_after:,.2f}` NPS\n"
-                f"🔢 **كم تبقى للكود (لم يُستخدم):** `{remaining_uses}`\n"
+                f"🔢 **كم تبقى للكود:** `{remaining_uses}`\n"
                 f"📅 **الوقت:** `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`\n"
                 f"✨ ─────────────────── ✨"
             )
@@ -3653,7 +3665,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             u["step"] = f"adm_input_ch_set_{s_key}"
             save_user(u)
             await query.edit_message_text(
-                f"✍️ **أرسل رابط {s_label} أو قم بتحويل أي منشور منها مباشرة إلى هنا:**\n"
+                f"✍️ **أرسل رابط {s_label} أو قم بتحويل أي منشور منها مباشرة إلى هنا (حتى لو كانت قناة خاصة):**\n"
                 f"⚠️ تأكد من رفع البوت مشرفاً فيها.",
                 parse_mode="Markdown",
                 reply_markup=cancel_keyboard("adm_sec_channels")
