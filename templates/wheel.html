@@ -3,22 +3,23 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>عجلة الحظ الملكية 🎰</title>
-    <!-- خط Cairo ورسوم الأيقونات -->
-    <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;700;900&display=swap" rel="stylesheet">
+    <title>عجلة جولدن</title>
+    <!-- خط Cairo للوضوح والفخامة -->
+    <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@600;700;800;900&display=swap" rel="stylesheet">
     <script src="https://telegram.org/js/telegram-web-app.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.5.1/dist/confetti.browser.min.js"></script>
     
     <style>
         :root {
-            --bg-dark: #120104;
-            --crimson-dark: #3a0007;
-            --crimson-main: #6b000f;
-            --crimson-light: #9e0016;
-            --gold-primary: #ffd700;
-            --gold-light: #fff099;
-            --gold-dark: #b8860b;
-            --text-color: #ffffff;
+            --bg-obsidian: #070606;
+            --bg-surface: #14100d;
+            --gold-bright: #fff3b0;
+            --gold-primary: #e6b83f;
+            --gold-mid: #c59122;
+            --gold-dark: #7a520c;
+            --crimson-rich: #3b050b;
+            --crimson-deep: #1a0205;
+            --text-light: #fdf8e7;
         }
 
         * {
@@ -27,127 +28,210 @@
             padding: 0;
             font-family: 'Cairo', sans-serif;
             user-select: none;
+            -webkit-tap-highlight-color: transparent;
         }
 
         body {
-            background: radial-gradient(circle at center, #4a000a 0%, var(--bg-dark) 90%);
+            background:
+                radial-gradient(circle at 50% 35%, rgba(197, 145, 34, 0.18) 0%, rgba(59, 5, 11, 0.35) 38%, rgba(7, 6, 6, 1) 82%),
+                linear-gradient(180deg, #0d0907 0%, #050404 100%);
             min-height: 100vh;
             display: flex;
             flex-direction: column;
             align-items: center;
             justify-content: space-between;
-            color: var(--text-color);
-            padding: 15px;
+            color: var(--text-light);
+            padding: 16px 14px 22px;
             overflow-x: hidden;
         }
 
-        /* شريط معلومات المستخدم العلوي */
+        /* شريط معلومات المستخدم العلوي الفخم */
         .header-card {
             width: 100%;
-            max-width: 450px;
-            background: rgba(58, 0, 7, 0.7);
-            border: 2px solid var(--gold-dark);
-            box-shadow: 0 0 15px rgba(255, 215, 0, 0.2);
-            backdrop-filter: blur(10px);
+            max-width: 440px;
+            background: linear-gradient(145deg, rgba(28, 20, 14, 0.88), rgba(14, 10, 8, 0.94));
+            border: 1.5px solid rgba(230, 184, 63, 0.55);
+            box-shadow:
+                0 12px 30px rgba(0, 0, 0, 0.65),
+                inset 0 1px 0 rgba(255, 243, 176, 0.25);
+            backdrop-filter: blur(14px);
             border-radius: 20px;
-            padding: 12px 20px;
+            padding: 12px 18px;
             display: flex;
             justify-content: space-between;
             align-items: center;
-            margin-bottom: 15px;
+            gap: 10px;
         }
 
         .user-info {
             display: flex;
             flex-direction: column;
+            gap: 1px;
+            min-width: 0;
         }
 
         .user-name {
             font-size: 1rem;
+            font-weight: 800;
+            color: var(--gold-bright);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .brand-subtitle {
+            font-size: 0.72rem;
             font-weight: 700;
-            color: var(--gold-primary);
+            letter-spacing: 0.4px;
+            color: rgba(230, 184, 63, 0.78);
         }
 
         .stats-container {
             display: flex;
-            gap: 10px;
+            gap: 8px;
+            flex-shrink: 0;
         }
 
         .stat-badge {
-            background: linear-gradient(135deg, #2b0005, #50000a);
-            border: 1px solid var(--gold-primary);
-            border-radius: 12px;
-            padding: 5px 12px;
-            font-size: 0.85rem;
+            background: linear-gradient(160deg, rgba(46, 33, 18, 0.9), rgba(18, 13, 9, 0.95));
+            border: 1px solid rgba(230, 184, 63, 0.55);
+            border-radius: 14px;
+            padding: 6px 12px;
+            font-size: 0.82rem;
             display: flex;
             align-items: center;
             gap: 5px;
-            font-weight: bold;
+            font-weight: 800;
+            box-shadow: inset 0 1px 0 rgba(255, 243, 176, 0.16);
+        }
+
+        .stat-badge .label {
+            color: rgba(253, 248, 231, 0.75);
+            font-weight: 600;
+            font-size: 0.76rem;
         }
 
         .stat-badge .val {
-            color: var(--gold-primary);
+            color: var(--gold-bright);
+            font-weight: 900;
+            font-size: 0.9rem;
+        }
+
+        /* عنوان عجلة جولدن الفخم */
+        .title-block {
+            text-align: center;
+            margin: 10px 0 4px;
+        }
+
+        .wheel-title {
+            font-size: 1.9rem;
+            font-weight: 900;
+            background: linear-gradient(180deg, #fff6c9 0%, #e6b83f 48%, #a67214 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            filter: drop-shadow(0 4px 14px rgba(230, 184, 63, 0.3));
+            letter-spacing: 0.5px;
+            line-height: 1.25;
+        }
+
+        .wheel-divider {
+            width: 110px;
+            height: 2px;
+            margin: 6px auto 0;
+            background: linear-gradient(90deg, transparent, var(--gold-primary), transparent);
+            border-radius: 2px;
         }
 
         /* حاوية العجلة والمؤشر */
+        .wheel-section {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            width: 100%;
+            max-width: 410px;
+            margin: auto 0;
+        }
+
         .wheel-outer-wrapper {
             position: relative;
             width: 100%;
-            max-width: 380px;
+            max-width: 375px;
             aspect-ratio: 1;
             display: flex;
             justify-content: center;
             align-items: center;
-            margin: auto 0;
         }
 
-        /* الإطار الخارجي المضيء للعجلة */
+        /* هالة خلفية فاخرة للعجلة */
+        .wheel-outer-wrapper::before {
+            content: "";
+            position: absolute;
+            inset: -12px;
+            border-radius: 50%;
+            background: radial-gradient(circle, rgba(230, 184, 63, 0.24) 0%, rgba(230, 184, 63, 0.04) 55%, transparent 72%);
+            filter: blur(8px);
+            pointer-events: none;
+        }
+
+        /* الإطار الخارجي الذهبي الملكي للعجلة */
         .wheel-frame {
             position: relative;
             width: 100%;
             height: 100%;
             border-radius: 50%;
-            padding: 12px;
-            background: radial-gradient(circle, #800010 0%, #200004 100%);
-            border: 6px solid var(--gold-primary);
-            box-shadow: 0 0 30px rgba(255, 215, 0, 0.4), inset 0 0 20px rgba(0,0,0,0.8);
+            padding: 15px;
+            background:
+                conic-gradient(from 0deg, #fff1aa, #b88218, #ffe588, #7a520c, #fff1aa, #b88218, #ffe588, #7a520c, #fff1aa);
+            box-shadow:
+                0 18px 45px rgba(0, 0, 0, 0.85),
+                0 0 38px rgba(230, 184, 63, 0.28),
+                inset 0 0 18px rgba(0, 0, 0, 0.7);
             display: flex;
             justify-content: center;
             align-items: center;
         }
 
-        /* مصابيح الزينة الدائرية (LEDs) */
+        .wheel-inner-ring {
+            position: relative;
+            width: 100%;
+            height: 100%;
+            border-radius: 50%;
+            background: #120806;
+            padding: 4px;
+            box-shadow: inset 0 0 16px rgba(0, 0, 0, 0.95);
+            display: flex;
+            justify-content: center;
+            align-items: center;
+        }
+
+        /* مصابيح الإطار الذهبية الراقية */
         .led-light {
             position: absolute;
-            width: 10px;
-            height: 10px;
+            width: 9px;
+            height: 9px;
             border-radius: 50%;
-            background: var(--gold-light);
-            box-shadow: 0 0 8px var(--gold-primary);
-            animation: blink 1.2s infinite alternate;
+            background: radial-gradient(circle, #ffffff 0%, #ffe68a 55%, #b88218 100%);
+            box-shadow: 0 0 10px rgba(255, 229, 136, 0.95);
+            animation: blink 1.6s infinite alternate ease-in-out;
+            z-index: 5;
         }
 
         @keyframes blink {
-            0% { opacity: 0.3; transform: scale(0.8); }
-            100% { opacity: 1; transform: scale(1.2); box-shadow: 0 0 12px var(--gold-primary); }
+            0% { opacity: 0.38; transform: scale(0.82); }
+            100% { opacity: 1; transform: scale(1.18); box-shadow: 0 0 14px #ffe68a; }
         }
 
-        /* مؤشر السهم العلوي */
+        /* مؤشر السهم العلوي الملكي */
         .pointer {
             position: absolute;
-            top: -12px;
+            top: -15px;
             left: 50%;
             transform: translateX(-50%);
-            z-index: 20;
-            width: 38px;
-            height: 48px;
-            filter: drop-shadow(0 4px 6px rgba(0,0,0,0.7));
-        }
-
-        .pointer path {
-            fill: url(#goldGradient);
-            stroke: #ffffff;
-            stroke-width: 1.5;
+            z-index: 25;
+            width: 44px;
+            height: 54px;
+            filter: drop-shadow(0 6px 10px rgba(0, 0, 0, 0.85));
         }
 
         /* كائن العجلة */
@@ -155,113 +239,117 @@
             width: 100%;
             height: 100%;
             border-radius: 50%;
-            transition: transform 5s cubic-bezier(0.15, 0.99, 0.15, 0.99);
+            transition: transform 5s cubic-bezier(0.14, 0.97, 0.14, 0.99);
+            display: block;
         }
 
-        /* زر المنتصف للدوران */
+        /* زر المنتصف الذهبي للدوران */
         .center-btn {
             position: absolute;
             top: 50%;
             left: 50%;
             transform: translate(-50%, -50%);
-            width: 80px;
-            height: 80px;
+            width: 88px;
+            height: 88px;
             border-radius: 50%;
-            background: radial-gradient(circle, var(--gold-light) 0%, var(--gold-dark) 100%);
-            border: 4px solid #ffffff;
-            box-shadow: 0 0 20px rgba(0, 0, 0, 0.8), 0 0 15px var(--gold-primary);
-            z-index: 10;
+            background: radial-gradient(circle at 35% 30%, #fff6c9 0%, #e6b83f 42%, #8e5f10 100%);
+            border: 4px solid #1c1208;
+            box-shadow:
+                0 0 0 3px #f6d56f,
+                0 10px 26px rgba(0, 0, 0, 0.88),
+                inset 0 2px 6px rgba(255, 255, 255, 0.65);
+            z-index: 15;
             cursor: pointer;
             display: flex;
             flex-direction: column;
             justify-content: center;
             align-items: center;
-            color: #3a0007;
+            color: #1e1104;
             font-weight: 900;
-            font-size: 1.1rem;
-            transition: all 0.2s ease;
+            font-size: 1.2rem;
+            transition: transform 0.18s ease, filter 0.2s ease, opacity 0.2s ease;
+        }
+
+        .center-btn span.sub {
+            font-size: 0.68rem;
+            font-weight: 800;
+            letter-spacing: 1px;
+            opacity: 0.82;
+            margin-top: -3px;
         }
 
         .center-btn:active {
-            transform: translate(-50%, -50%) scale(0.92);
+            transform: translate(-50%, -50%) scale(0.93);
         }
 
         .center-btn.disabled {
-            filter: grayscale(0.8);
-            opacity: 0.7;
+            filter: grayscale(0.65) brightness(0.75);
+            opacity: 0.78;
             cursor: not-allowed;
         }
 
-        /* النافذة المنبثقة للنتيجة */
-        .modal-overlay {
-            position: fixed;
-            top: 0; left: 0; right: 0; bottom: 0;
-            background: rgba(0, 0, 0, 0.85);
+        /* مربع النتيجة أسفل العجلة (يظهر 5 ثواني ثم يختفي) */
+        .result-box-wrapper {
+            width: 100%;
+            max-width: 375px;
+            min-height: 76px;
             display: flex;
-            justify-content: center;
             align-items: center;
-            z-index: 100;
-            opacity: 0;
-            pointer-events: none;
-            transition: opacity 0.3s ease;
+            justify-content: center;
+            margin-top: 20px;
         }
 
-        .modal-overlay.active {
+        .result-box {
+            width: 100%;
+            background: linear-gradient(145deg, rgba(35, 24, 14, 0.96), rgba(16, 11, 8, 0.98));
+            border: 1.5px solid var(--gold-primary);
+            border-radius: 18px;
+            padding: 14px 20px;
+            text-align: center;
+            box-shadow:
+                0 12px 30px rgba(0, 0, 0, 0.75),
+                0 0 22px rgba(230, 184, 63, 0.22),
+                inset 0 1px 0 rgba(255, 243, 176, 0.25);
+            opacity: 0;
+            transform: translateY(10px) scale(0.96);
+            pointer-events: none;
+            transition: opacity 0.3s ease, transform 0.3s ease;
+        }
+
+        .result-box.visible {
             opacity: 1;
+            transform: translateY(0) scale(1);
             pointer-events: auto;
         }
 
-        .modal-card {
-            background: linear-gradient(135deg, #4a000a, #1a0003);
-            border: 3px solid var(--gold-primary);
-            border-radius: 25px;
-            padding: 30px;
-            text-align: center;
-            width: 85%;
-            max-width: 350px;
-            box-shadow: 0 0 30px var(--gold-dark);
-            transform: scale(0.7);
-            transition: transform 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+        .result-box .res-label {
+            font-size: 0.85rem;
+            color: rgba(253, 248, 231, 0.78);
+            font-weight: 700;
+            margin-bottom: 2px;
         }
 
-        .modal-overlay.active .modal-card {
-            transform: scale(1);
-        }
-
-        .modal-icon {
-            font-size: 3.5rem;
-            margin-bottom: 10px;
-        }
-
-        .modal-title {
-            color: var(--gold-primary);
-            font-size: 1.5rem;
-            margin-bottom: 10px;
-        }
-
-        .modal-body {
-            font-size: 1.1rem;
-            margin-bottom: 20px;
-            color: #fff;
-        }
-
-        .modal-btn {
-            background: linear-gradient(135deg, var(--gold-primary), var(--gold-dark));
-            color: #200004;
-            border: none;
-            padding: 10px 30px;
-            border-radius: 20px;
+        .result-box .res-value {
+            font-size: 1.45rem;
             font-weight: 900;
-            font-size: 1rem;
-            cursor: pointer;
-            box-shadow: 0 4px 10px rgba(0,0,0,0.3);
+            color: var(--gold-bright);
+            letter-spacing: 0.3px;
+        }
+
+        .result-box.loss-state {
+            border-color: rgba(180, 150, 95, 0.55);
+        }
+
+        .result-box.loss-state .res-value {
+            color: #e6d5b8;
         }
 
         .footer-note {
             font-size: 0.8rem;
-            color: rgba(255, 255, 255, 0.5);
+            color: rgba(253, 248, 231, 0.45);
             text-align: center;
-            margin-top: 10px;
+            margin-top: 8px;
+            font-weight: 600;
         }
     </style>
 </head>
@@ -271,59 +359,67 @@
     <div class="header-card">
         <div class="user-info">
             <span class="user-name" id="userName">جاري التحميل...</span>
-            <span style="font-size: 0.75rem; color: #ccc;">عجلة الحظ التفاعلية</span>
+            <span class="brand-subtitle">عجلة جولدن</span>
         </div>
         <div class="stats-container">
             <div class="stat-badge">
-                <span>🎁</span>
+                <span class="label">اللفات:</span>
                 <span class="val" id="spinsCount">0</span>
-                <span>لفات</span>
             </div>
             <div class="stat-badge">
-                <span>💰</span>
-                <span class="val" id="userBalance">0.0</span>
+                <span class="label">الرصيد:</span>
+                <span class="val" id="userBalance">0.00</span>
             </div>
         </div>
     </div>
 
-    <!-- العجلة -->
-    <div class="wheel-outer-wrapper">
-        <!-- السهم الذهبي العلوي -->
-        <svg class="pointer" viewBox="0 0 30 40">
-            <defs>
-                <linearGradient id="goldGradient" x1="0%" y1="0%" x2="100%" y2="100%">
-                    <stop offset="0%" stop-color="#fff099"/>
-                    <stop offset="50%" stop-color="#ffd700"/>
-                    <stop offset="100%" stop-color="#b8860b"/>
-                </linearGradient>
-            </defs>
-            <path d="M 0,0 L 30,0 L 15,35 Z" />
-        </svg>
+    <!-- العنوان -->
+    <div class="title-block">
+        <h1 class="wheel-title">عجلة جولدن</h1>
+        <div class="wheel-divider"></div>
+    </div>
 
-        <div class="wheel-frame" id="wheelFrame">
-            <!-- مصابيح حافة العجلة تُنشأ تلقائياً بواسطة JS -->
-            <canvas id="wheel" width="600" height="600"></canvas>
-            
-            <!-- زر التدوير المنتصف -->
-            <button class="center-btn" id="spinBtn" onclick="startSpin()">
-                <span>دوران</span>
-                <span style="font-size: 0.7rem; opacity: 0.8;">SPIN</span>
-            </button>
+    <!-- العجلة + مربع النتيجة أسفلها -->
+    <div class="wheel-section">
+        <div class="wheel-outer-wrapper">
+            <!-- السهم الذهبي العلوي -->
+            <svg class="pointer" viewBox="0 0 40 50">
+                <defs>
+                    <linearGradient id="goldPointerGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                        <stop offset="0%" stop-color="#fff6c9"/>
+                        <stop offset="45%" stop-color="#e6b83f"/>
+                        <stop offset="100%" stop-color="#7a520c"/>
+                    </linearGradient>
+                </defs>
+                <path d="M 4,4 L 36,4 L 20,45 Z" fill="url(#goldPointerGrad)" stroke="#1a1106" stroke-width="2.5" stroke-linejoin="round"/>
+                <circle cx="20" cy="12" r="4" fill="#fff8d6" stroke="#7a520c" stroke-width="1.5"/>
+            </svg>
+
+            <div class="wheel-frame" id="wheelFrame">
+                <!-- مصابيح حافة العجلة تُنشأ تلقائياً -->
+                <div class="wheel-inner-ring">
+                    <canvas id="wheel" width="800" height="800"></canvas>
+                </div>
+
+                <!-- زر التدوير في المنتصف -->
+                <button class="center-btn" id="spinBtn" onclick="startSpin()">
+                    <span>دوران</span>
+                    <span class="sub">GOLDEN</span>
+                </button>
+            </div>
+        </div>
+
+        <!-- مربع النتيجة أسفل العجلة (يختفي خلال 5 ثوانٍ) -->
+        <div class="result-box-wrapper">
+            <div class="result-box" id="resultBox">
+                <div class="res-label" id="resultLabel">النتيجة</div>
+                <div class="res-value" id="resultValue">0</div>
+            </div>
         </div>
     </div>
 
     <div class="footer-note">
-        اضغط على الزر في المنتصف لتجربة حظك اليوم!
-    </div>
-
-    <!-- نافذة عرض النتيجة -->
-    <div class="modal-overlay" id="resultModal">
-        <div class="modal-card">
-            <div class="modal-icon" id="modalIcon">🎉</div>
-            <div class="modal-title" id="modalTitle">مبروك!</div>
-            <div class="modal-body" id="modalBody">لقد فزت بـ 500 رصيد</div>
-            <button class="modal-btn" onclick="closeModal()">استمرار</button>
-        </div>
+        اضغط على الزر في المنتصف لتدوير عجلة جولدن
     </div>
 
     <script>
@@ -340,115 +436,144 @@
             if (!uid && window.Telegram?.WebApp?.initDataUnsafe?.user?.id) {
                 uid = window.Telegram.WebApp.initDataUnsafe.user.id;
             }
-            return uid || "12345678"; // افتراضي للتجربة إن لم يتوفر
+            return uid || "12345678";
         }
 
         const USER_ID = getUserId();
 
-        // قائمة القطاعات الـ 12 بالترتيب الدقيق المطلوب
+        // قطاعات عجلة جولدن (بدون إيموجي، بدون بونص 20%، بدون محاولة مجددا، بدون 1000، مع استبدال حظ اوفر بـ 0)
+        // تم الحفاظ على نفس معرفات قاعدة البيانات (id) لربط الخوارزميات مع البوت
         const SLICES = [
-            { id: "luck", label: "حظ اوفر", emoji: "🍀", color: "#4a000a" },
-            { id: "5", label: "5", emoji: "💵", color: "#800010" },
-            { id: "10", label: "10", emoji: "💵", color: "#4a000a" },
-            { id: "15", label: "15", emoji: "💵", color: "#800010" },
-            { id: "try_again", label: "حاول مجددا", emoji: "🔄", color: "#4a000a" },
-            { id: "25", label: "25", emoji: "💎", color: "#800010" },
-            { id: "50", label: "50", emoji: "💎", color: "#4a000a" },
-            { id: "100", label: "100", emoji: "👑", color: "#800010" },
-            { id: "250", label: "250", emoji: "🎁", color: "#4a000a" },
-            { id: "dep_bonus_20", label: "بونص 20%", emoji: "⚡", color: "#800010" },
-            { id: "500", label: "500", emoji: "🏆", color: "#4a000a" },
-            { id: "1000", label: "1000", emoji: "🚀", color: "#800010" }
+            { id: "luck", label: "0",   bg1: "#1a1410", bg2: "#0c0907", text: "#e2cf9f" },
+            { id: "5",    label: "5",   bg1: "#4d0b14", bg2: "#260307", text: "#fff4c2" },
+            { id: "10",   label: "10",  bg1: "#1f1812", bg2: "#0e0a07", text: "#f2d275" },
+            { id: "15",   label: "15",  bg1: "#580d17", bg2: "#2a0409", text: "#fff4c2" },
+            { id: "25",   label: "25",  bg1: "#1f1812", bg2: "#0e0a07", text: "#f2d275" },
+            { id: "50",   label: "50",  bg1: "#580d17", bg2: "#2a0409", text: "#fff4c2" },
+            { id: "100",  label: "100", bg1: "#1f1812", bg2: "#0e0a07", text: "#f2d275" },
+            { id: "250",  label: "250", bg1: "#580d17", bg2: "#2a0409", text: "#fff4c2" },
+            { id: "500",  label: "500", bg1: "#291e0c", bg2: "#120c04", text: "#ffe985" }
         ];
+
+        // خريطة لتحويل أي نتيجة قادمة من البوت في حال تم إرجاع معرفات قديمة (try_again, dep_bonus_20, 1000) إلى القطاع المناسب بصرياً دون كسر الاتصال
+        function resolveSliceIndex(resultId) {
+            const directIdx = SLICES.findIndex(s => s.id === String(resultId));
+            if (directIdx !== -1) return directIdx;
+            if (resultId === "1000") return SLICES.findIndex(s => s.id === "500");
+            return 0; // "luck" -> 0
+        }
 
         let currentRotation = 0;
         let isSpinning = false;
         let userSpins = 0;
+        let hideResultTimer = null;
 
-        // رسم العجلة ومصابيح LED
         function initWheel() {
             createLEDs();
             drawWheelCanvas();
             loadUserData();
         }
 
-        // إنشاء المصابيح على الإطار
+        // إنشاء مصابيح ذهبية متناغمة على الإطار الخارجي
         function createLEDs() {
             const frame = document.getElementById("wheelFrame");
-            const totalLEDs = 16;
+            const totalLEDs = 18;
             for (let i = 0; i < totalLEDs; i++) {
                 const angle = (i * (360 / totalLEDs)) * (Math.PI / 180);
                 const led = document.createElement("div");
                 led.className = "led-light";
-                // تعيين مكان المصباح على الدائرة
-                const r = 48; // نسبة مئوية
+                const r = 47.6;
                 const left = 50 + r * Math.cos(angle);
                 const top = 50 + r * Math.sin(angle);
-                led.style.left = `calc(${left}% - 5px)`;
-                led.style.top = `calc(${top}% - 5px)`;
-                led.style.animationDelay = `${(i % 2) * 0.6}s`;
+                led.style.left = `calc(${left}% - 4.5px)`;
+                led.style.top = `calc(${top}% - 4.5px)`;
+                led.style.animationDelay = `${(i % 2) * 0.8}s`;
                 frame.appendChild(led);
             }
         }
 
-        // رسم قطع العجلة والنصوص على Canvas
+        // رسم العجلة بدقة عالية وأرقام كبيرة وفخمة بدون أي إيموجي
         function drawWheelCanvas() {
             const canvas = document.getElementById("wheel");
             const ctx = canvas.getContext("2d");
             const numSlices = SLICES.length;
             const sliceAngle = (2 * Math.PI) / numSlices;
-            const radius = canvas.width / 2;
+            const cx = canvas.width / 2;
+            const cy = canvas.height / 2;
+            const radius = cx - 6;
 
             ctx.clearRect(0, 0, canvas.width, canvas.height);
 
             for (let i = 0; i < numSlices; i++) {
+                const slice = SLICES[i];
                 const startAngle = i * sliceAngle - Math.PI / 2;
                 const endAngle = startAngle + sliceAngle;
 
-                // رسم القطاع
+                // تدرج لوني فاخر لكل قطاع
+                const grad = ctx.createRadialGradient(cx, cy, radius * 0.15, cx, cy, radius);
+                grad.addColorStop(0, slice.bg2);
+                grad.addColorStop(1, slice.bg1);
+
                 ctx.beginPath();
-                ctx.moveTo(radius, radius);
-                ctx.arc(radius, radius, radius - 8, startAngle, endAngle);
-                ctx.fillStyle = SLICES[i].color;
+                ctx.moveTo(cx, cy);
+                ctx.arc(cx, cy, radius, startAngle, endAngle);
+                ctx.closePath();
+                ctx.fillStyle = grad;
                 ctx.fill();
 
-                // حدود القطاع الذهبية
-                ctx.lineWidth = 2;
-                ctx.strokeStyle = "#ffd700";
+                // خطوط فصل ذهبية أنيقة
+                ctx.lineWidth = 4;
+                ctx.strokeStyle = "#e6b83f";
                 ctx.stroke();
 
-                // كتابة النص والإيموجي
+                // رسم الرقم بحجم كبير وواضح جداً بدون أي إيموجي
                 ctx.save();
-                ctx.translate(radius, radius);
+                ctx.translate(cx, cy);
                 ctx.rotate(startAngle + sliceAngle / 2);
-                ctx.textAlign = "right";
-                ctx.fillStyle = "#ffffff";
-                
-                // إضافة خط النص وحجمه
-                ctx.font = "bold 20px 'Cairo', sans-serif";
-                ctx.fillText(SLICES[i].label, radius - 35, 5);
+                ctx.textAlign = "center";
+                ctx.textBaseline = "middle";
 
-                ctx.font = "18px 'Cairo'";
-                ctx.fillText(SLICES[i].emoji, radius - 15, 5);
+                const textRadius = radius * 0.67;
+                ctx.font = "900 58px 'Cairo', sans-serif";
+
+                // ظل فخم للأرقام لإبرازها
+                ctx.shadowColor = "rgba(0, 0, 0, 0.9)";
+                ctx.shadowBlur = 10;
+                ctx.shadowOffsetX = 0;
+                ctx.shadowOffsetY = 3;
+
+                // حدود داكنة خفيفة جداً حول الرقم للوضوح
+                ctx.lineWidth = 5;
+                ctx.strokeStyle = "rgba(15, 8, 2, 0.75)";
+                ctx.strokeText(slice.label, textRadius, 2);
+
+                ctx.fillStyle = slice.text;
+                ctx.fillText(slice.label, textRadius, 2);
                 ctx.restore();
             }
 
-            // إطار داخلي جميل
+            // إطار ذهبي داخلي مزدوج
             ctx.beginPath();
-            ctx.arc(radius, radius, radius - 8, 0, 2 * Math.PI);
+            ctx.arc(cx, cy, radius - 2, 0, 2 * Math.PI);
             ctx.lineWidth = 8;
-            ctx.strokeStyle = "#ffd700";
+            ctx.strokeStyle = "#e6b83f";
+            ctx.stroke();
+
+            ctx.beginPath();
+            ctx.arc(cx, cy, radius - 10, 0, 2 * Math.PI);
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = "rgba(255, 243, 176, 0.65)";
             ctx.stroke();
         }
 
-        // جلب بيانات المستخدم من سيرفر Flask
+        // جلب بيانات المستخدم من سيرفر Flask (نفس الاتصال الأصلي)
         async function loadUserData() {
             try {
                 const res = await fetch(`/api/user/get?user_id=${USER_ID}`);
                 const data = await res.json();
                 if (data.success) {
                     document.getElementById("userName").innerText = data.full_name;
-                    document.getElementById("userBalance").innerText = data.balance.toFixed(2);
+                    document.getElementById("userBalance").innerText = Number(data.balance).toFixed(2);
                     document.getElementById("spinsCount").innerText = data.free_spins;
                     userSpins = data.free_spins;
 
@@ -463,11 +588,38 @@
             }
         }
 
-        // تشغيل عملية التدوير
+        // إظهار مربع النتيجة أسفل العجلة وإخفاؤه تلقائياً بعد 5 ثوانٍ
+        function showResultBox(label, valueText, isWin) {
+            const box = document.getElementById("resultBox");
+            const lbl = document.getElementById("resultLabel");
+            const val = document.getElementById("resultValue");
+
+            if (hideResultTimer) {
+                clearTimeout(hideResultTimer);
+                hideResultTimer = null;
+            }
+
+            lbl.innerText = label;
+            val.innerText = valueText;
+
+            if (isWin) {
+                box.classList.remove("loss-state");
+            } else {
+                box.classList.add("loss-state");
+            }
+
+            box.classList.add("visible");
+
+            hideResultTimer = setTimeout(() => {
+                box.classList.remove("visible");
+            }, 5000);
+        }
+
+        // تشغيل عملية التدوير والاتصال بالخوارزميات في البوت
         async function startSpin() {
             if (isSpinning) return;
             if (userSpins <= 0) {
-                alert("ليس لديك لفات مجانية متاحة حالياً!");
+                showResultBox("تنبيه", "لا توجد لفات متاحة", false);
                 return;
             }
 
@@ -475,7 +627,6 @@
             document.getElementById("spinBtn").classList.add("disabled");
 
             try {
-                // الاتصال بـ API عجلة الحظ في سيرفر Flask
                 const res = await fetch("/api/wheel/spin", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
@@ -485,49 +636,47 @@
                 const data = await res.json();
 
                 if (!data.success) {
-                    alert(data.message || "حدث خطأ أثناء التدوير");
+                    showResultBox("تنبيه", data.message || "حدث خطأ أثناء التدوير", false);
                     isSpinning = false;
-                    document.getElementById("spinBtn").classList.remove("disabled");
+                    if (userSpins > 0) {
+                        document.getElementById("spinBtn").classList.remove("disabled");
+                    }
                     return;
                 }
 
-                // حساب زاوية التوقف بناءً على القيمة المرجعة من السيرفر
                 const targetResult = data.result;
-                const targetIndex = SLICES.findIndex(s => s.id === targetResult);
+                const targetIndex = resolveSliceIndex(targetResult);
 
-                if (targetIndex === -1) {
-                    console.error("النتيجة غير معروفة:", targetResult);
-                    isSpinning = false;
-                    return;
-                }
-
-                // حساب زاوية الوقوف الدقيقة
                 const numSlices = SLICES.length;
                 const sliceDegree = 360 / numSlices;
-                
-                // حساب منتصف القطاع المستهدف
                 const targetSliceCenter = (targetIndex * sliceDegree) + (sliceDegree / 2);
-                
-                // عدد الدورات الكاملة + زاوية القطاع العكسية لتقف تحت السهم العلوي
-                const extraRounds = 5 * 360; 
+
+                const extraRounds = 5 * 360;
                 const stopAngle = 360 - targetSliceCenter;
-                
-                // إضافة القليل من العشوائية داخل نفس القطاع لواقعية حركة السهم
-                const randomOffset = (Math.random() - 0.5) * (sliceDegree * 0.6);
-                
+                const randomOffset = (Math.random() - 0.5) * (sliceDegree * 0.5);
+
                 const finalRotation = currentRotation + extraRounds + (stopAngle - (currentRotation % 360)) + randomOffset;
                 currentRotation = finalRotation;
 
                 const wheelCanvas = document.getElementById("wheel");
                 wheelCanvas.style.transform = `rotate(${finalRotation}deg)`;
 
-                // الانتظار حتى انتهاء انيميشن الدوران (5 ثوانٍ)
                 setTimeout(() => {
                     isSpinning = false;
-                    showResultModal(data, SLICES[targetIndex]);
-                    
-                    // تحديث الرصيد واللفات الحية
-                    document.getElementById("userBalance").innerText = data.new_balance.toFixed(2);
+
+                    if (data.reward_balance > 0) {
+                        showResultBox("النتيجة", `+${data.reward_balance}`, true);
+                        confetti({
+                            particleCount: 90,
+                            spread: 65,
+                            origin: { y: 0.58 },
+                            colors: ["#fff3b0", "#e6b83f", "#c59122", "#ffffff"]
+                        });
+                    } else {
+                        showResultBox("النتيجة", "0", false);
+                    }
+
+                    document.getElementById("userBalance").innerText = Number(data.new_balance).toFixed(2);
                     document.getElementById("spinsCount").innerText = data.new_free_spins;
                     userSpins = data.new_free_spins;
 
@@ -538,48 +687,14 @@
 
             } catch (err) {
                 console.error("خطأ أثناء الاتصال بالسيرفر:", err);
+                showResultBox("تنبيه", "تعذر الاتصال بالسيرفر", false);
                 isSpinning = false;
-                document.getElementById("spinBtn").classList.remove("disabled");
+                if (userSpins > 0) {
+                    document.getElementById("spinBtn").classList.remove("disabled");
+                }
             }
         }
 
-        // عرض نافذة الفوز / النتيجة
-        function showResultModal(data, sliceObj) {
-            const modal = document.getElementById("resultModal");
-            const icon = document.getElementById("modalIcon");
-            const title = document.getElementById("modalTitle");
-            const body = document.getElementById("modalBody");
-
-            icon.innerText = sliceObj.emoji;
-
-            if (data.reward_balance > 0) {
-                title.innerText = "مبروك! فوز رائع 🎉";
-                body.innerText = `لقد ربحت ${data.reward_balance} رصيد أضيف لحسابك مباشرة!`;
-                // إطلاق القصاصات الملونة (Confetti) عند الفوز
-                confetti({
-                    particleCount: 100,
-                    spread: 70,
-                    origin: { y: 0.6 }
-                });
-            } else if (sliceObj.id === "try_again") {
-                title.innerText = "حاول مجدداً 🔄";
-                body.innerText = "حصلت على فرصة إضافية! لم تخسر أي لفة.";
-            } else if (sliceObj.id === "dep_bonus_20") {
-                title.innerText = "بونص شحن 20% ⚡";
-                body.innerText = "تم تفعيل بونص 20% إضافي على إيداعك القادم!";
-            } else {
-                title.innerText = "حظ أوفر 🍀";
-                body.innerText = "خيرها بغيرها! نتمنى لك حظاً أفضل في اللفة القادمة.";
-            }
-
-            modal.classList.add("active");
-        }
-
-        function closeModal() {
-            document.getElementById("resultModal").classList.remove("active");
-        }
-
-        // تشغيل العجلة عند تحميل الصفحة
         window.onload = initWheel;
     </script>
 </body>
