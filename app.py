@@ -354,7 +354,7 @@ def play_game():
     })
 
 # ----------------------------------------------------
-# 6. محرك عجلة الحظ (يستجيب لخوارزميات البوت)
+# 6. محرك عجلة الحظ (يستجيب لخوارزميات البوت + إشعار العميل وقناة المدير)
 # ----------------------------------------------------
 @app.route("/api/wheel/spin", methods=["POST"])
 def spin_wheel():
@@ -366,12 +366,14 @@ def spin_wheel():
 
     conn = get_db()
     cursor = conn.cursor()
-    cursor.execute("SELECT balance, free_spins FROM users WHERE user_id = ?", (user_id,))
+    cursor.execute("SELECT full_name, balance, free_spins FROM users WHERE user_id = ?", (user_id,))
     user = cursor.fetchone()
 
     if not user or (user["free_spins"] or 0) <= 0:
         conn.close()
         return jsonify({"success": False, "message": "ليس لديك لفات مجانية متاحة!"}), 400
+
+    full_name = user["full_name"] or f"User_{user_id}"
 
     keys = [
         'wheel_prob_luck', 'wheel_prob_5', 'wheel_prob_10', 'wheel_prob_15',
@@ -412,14 +414,67 @@ def spin_wheel():
 
     cursor.execute("SELECT balance, free_spins FROM users WHERE user_id = ?", (user_id,))
     updated_user = cursor.fetchone()
-    new_balance = updated_user["balance"]
-    new_spins = updated_user["free_spins"]
+    new_balance = float(updated_user["balance"] or 0.0)
+    new_spins = int(updated_user["free_spins"] or 0)
 
     cursor.execute("INSERT INTO logs (user_id, action, amount) VALUES (?, ?, ?)",
                    (user_id, f"دوران عجلة الحظ (النتيجة: {result})", reward_balance))
 
+    # جلب قناة إشعارات العجلة المخصصة للمدير
+    cursor.execute("SELECT value FROM settings WHERE key = 'wheel_channel_id'")
+    ch_row = cursor.fetchone()
+    wheel_ch_raw = (ch_row["value"] if ch_row and ch_row["value"] else "").strip()
+
     conn.commit()
     conn.close()
+
+    # تجهيز نص النتيجة وإرسال إشعار للعميل وقناة المدير في الخلفية
+    def _send_wheel_notifications():
+        result_labels = {
+            "luck": "حظ أوفر",
+            "try_again": "حاول مرة أخرى (إعادة لفة)",
+            "dep_bonus_20": "بونص شحن 20%"
+        }
+        result_text = f"{reward_balance:,.2f} NPS" if result.isdigit() else result_labels.get(result, str(result))
+
+        # 1) إشعار العميل داخل البوت
+        if reward_balance > 0:
+            user_msg = (
+                f"🎉 مبروك! ربحت في عجلة الحظ! 🎡\n"
+                f"✨ ─────────────────── ✨\n"
+                f"🎁 مبلغ الربح: {reward_balance:,.2f} NPS\n"
+                f"💰 رصيدك الحالي: {new_balance:,.2f} NPS\n"
+                f"🔄 لفاتك المتبقية: {new_spins} لفة\n"
+                f"✨ ─────────────────── ✨"
+            )
+        else:
+            user_msg = (
+                f"🎡 نتيجة تدوير عجلة الحظ:\n"
+                f"✨ ─────────────────── ✨\n"
+                f"🎁 النتيجة: {result_text}\n"
+                f"💰 رصيدك الحالي: {new_balance:,.2f} NPS\n"
+                f"🔄 لفاتك المتبقية: {new_spins} لفة\n"
+                f"✨ ─────────────────── ✨"
+            )
+        _send_tg_message_sync(user_id, user_msg)
+
+        # 2) إشعار قناة ربح العجلة المخصصة للمدير
+        if wheel_ch_raw:
+            ch_target = _normalize_tg_target(wheel_ch_raw)
+            if ch_target:
+                ch_msg = (
+                    f"🎡 إشعار نتيجة عجلة الحظ:\n"
+                    f"✨ ─────────────────── ✨\n"
+                    f"👤 اسم المستخدم: {full_name}\n"
+                    f"🆔 ايدي الحساب: {user_id}\n"
+                    f"💰 الرصيد الحالي: {new_balance:,.2f} NPS\n"
+                    f"🔄 عدد لفاته المتبقية: {new_spins} لفة\n"
+                    f"🎁 نتيجة اللفة: {result_text}\n"
+                    f"✨ ─────────────────── ✨"
+                )
+                _send_tg_message_sync(ch_target, ch_msg)
+
+    threading.Thread(target=_send_wheel_notifications, daemon=True).start()
 
     return jsonify({
         "success": True,
