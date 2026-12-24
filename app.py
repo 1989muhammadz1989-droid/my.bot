@@ -12,12 +12,10 @@ app = Flask(__name__, static_folder="static", template_folder="templates")
 
 DB_FILE = os.getenv("DB_FILE", "database.db")
 GAMES_DIR = os.getenv("GAMES_DIR", "games")
+GAMES_URL = os.getenv("GAMES_URL", "https://1989muhammadz1989-droid.github.io/my-bot-game1").rstrip("/")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 DEFAULT_ADMIN_ID = int(os.getenv("ADMIN_ID", "7255100997"))
 ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "").strip()
-
-# رابط واجهة الألعاب المستضافة على GitHub Pages
-GAMES_URL = os.getenv("GAMES_URL", "https://1989muhammadz1989-droid.github.io/my-bot-game1").rstrip("/")
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -43,7 +41,7 @@ WHEEL_DEFAULTS = {
 }
 
 # ----------------------------------------------------
-# CORS & Headers (مهم جداً للربط بين GitHub Pages و Render)
+# CORS & Headers
 # ----------------------------------------------------
 @app.after_request
 def add_cors_and_headers(response):
@@ -51,7 +49,6 @@ def add_cors_and_headers(response):
     response.headers["Access-Control-Allow-Origin"] = origin if origin else "*"
     response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Admin-Key, Accept"
     response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-    response.headers["Access-Control-Allow-Credentials"] = "true"
     if request.path.startswith("/games/") or request.path.startswith("/static/"):
         response.headers.setdefault("Cache-Control", "public, max-age=86400")
     return response
@@ -162,7 +159,7 @@ def init_db():
 init_db()
 
 # ----------------------------------------------------
-# 2. قراءة مجلد الألعاب ديناميكياً (ومع دعم قاعدة البيانات)
+# 2. قراءة مجلد الألعاب ديناميكياً
 # ----------------------------------------------------
 def load_games():
     games = {}
@@ -237,28 +234,6 @@ def load_games():
         except Exception as e:
             logger.error(f"خطأ في تحميل اللعبة {filepath}: {e}")
 
-    # إذا لم توجد ملفات JSON محلية (بعد فصل الألعاب في GitHub Pages)، حمّل إعدادات الألعاب من قاعدة البيانات مباشرة
-    cursor.execute("SELECT * FROM game_settings")
-    for row in cursor.fetchall():
-        g_id = row["game_id"]
-        if g_id not in games:
-            games[g_id] = {
-                "id": g_id,
-                "name": g_id,
-                "algo": {
-                    "loss_rate": row["loss_rate"],
-                    "normal_rate": row["normal_rate"],
-                    "medium_rate": row["medium_rate"],
-                    "high_rate": row["high_rate"],
-                    "mega_rate": row["mega_rate"],
-                    "normal_max": row["normal_max"] or 3.0,
-                    "medium_max": row["medium_max"] or 7.0,
-                    "high_max": row["high_max"] or 25.0,
-                    "mega_max": row["mega_max"] or 100.0,
-                    "profit_mode": row["profit_mode"] or "balanced",
-                }
-            }
-
     conn.close()
     return games
 
@@ -278,21 +253,23 @@ def index():
 @app.route("/health", methods=["GET", "HEAD"])
 @app.route("/ping", methods=["GET", "HEAD"])
 def health_check():
-    return jsonify({"status": "ok", "message": "Web API is running!", "games_url": GAMES_URL}), 200
+    return jsonify({"status": "ok", "message": "Web API is running!"}), 200
+
+from flask import redirect
 
 @app.route("/games", methods=["GET", "HEAD"])
 def games_page():
     games_file = os.path.join(app.template_folder, "games.html")
     if os.path.exists(games_file):
         return render_template("games.html")
-    return "Games Page", 200
+    return redirect(f"{GAMES_URL}/games.html", code=302)
 
 @app.route("/wheel", methods=["GET", "HEAD"])
 def wheel_page():
     wheel_file = os.path.join(app.template_folder, "wheel.html")
     if os.path.exists(wheel_file):
         return render_template("wheel.html")
-    return "Wheel Page", 200
+    return redirect(f"{GAMES_URL}/wheel.html", code=302)
 
 @app.route("/play/<game_id>")
 def play_live_game(game_id):
@@ -366,40 +343,8 @@ def play_game():
         return jsonify({"success": False, "message": "بيانات غير صالحة"}), 400
 
     games = load_games()
-    # إذا أُرسلت لعبة جديدة من مستودع GitHub Pages وغير موجودة مسبقاً في قاعدة البيانات، ننشئ لها خوارزمية افتراضية تلقائياً
     if game_id not in games:
-        default_algo = {
-            "loss_rate": 60.0,
-            "normal_rate": 25.0,
-            "medium_rate": 10.0,
-            "high_rate": 4.5,
-            "mega_rate": 0.5,
-            "normal_max": 3.0,
-            "medium_max": 7.0,
-            "high_max": 25.0,
-            "mega_max": 100.0,
-            "profit_mode": "balanced",
-        }
-        conn_tmp = get_db()
-        cur_tmp = conn_tmp.cursor()
-        cur_tmp.execute("""
-            INSERT OR IGNORE INTO game_settings (
-                game_id, loss_rate, normal_rate, medium_rate, high_rate, mega_rate,
-                normal_max, medium_max, high_max, mega_max, profit_mode
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            game_id,
-            default_algo["loss_rate"], default_algo["normal_rate"],
-            default_algo["medium_rate"], default_algo["high_rate"],
-            default_algo["mega_rate"], default_algo["normal_max"],
-            default_algo["medium_max"], default_algo["high_max"],
-            default_algo["mega_max"], default_algo["profit_mode"],
-        ))
-        conn_tmp.commit()
-        conn_tmp.close()
-        algo = default_algo
-    else:
-        algo = games[game_id]["algo"]
+        return jsonify({"success": False, "message": "اللعبة غير موجودة"}), 404
 
     conn = get_db()
     cursor = conn.cursor()
@@ -414,6 +359,7 @@ def play_game():
         conn.close()
         return jsonify({"success": False, "message": "رصيدك غير كافٍ للعب"}), 400
 
+    algo = games[game_id]["algo"]
     profit_mode = (algo.get("profit_mode") or "balanced").lower()
 
     loss_r = float(algo.get("loss_rate", 60.0))
