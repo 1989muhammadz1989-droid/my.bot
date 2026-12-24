@@ -49,6 +49,11 @@ RAW_SERVER_URL = os.getenv("SERVER_URL", "https://my-bot-j658.onrender.com")
 extracted_urls = re.findall(r'https?://[^\s\)\]]+', RAW_SERVER_URL)
 SERVER_URL = extracted_urls[0].rstrip('/') if extracted_urls else "https://my-bot-j658.onrender.com"
 
+# رابط مستودع الألعاب والعجلة على GitHub Pages
+RAW_GAMES_URL = os.getenv("GAMES_URL", "https://1989muhammadz1989-droid.github.io/my-bot-game1")
+extracted_games_urls = re.findall(r'https?://[^\s\)\]]+', RAW_GAMES_URL)
+GAMES_URL = extracted_games_urls[0].rstrip('/') if extracted_games_urls else "https://1989muhammadz1989-droid.github.io/my-bot-game1"
+
 # دعم قاعدة بيانات خارجية من Neon.tech (PostgreSQL) عند ضبط DATABASE_URL
 RAW_DATABASE_URL = os.getenv("DATABASE_URL", "").strip().strip('"').strip("'")
 if RAW_DATABASE_URL.startswith("DATABASE_URL="):
@@ -1936,8 +1941,8 @@ def _cfg_btn(btn_key: str, **kwargs) -> InlineKeyboardButton:
     )
 
 def main_menu_keyboard(is_admin=False):
-    games_url = f"{SERVER_URL}/games"
-    wheel_url = f"{SERVER_URL}/wheel"
+    games_url = f"{GAMES_URL}/games.html?api={SERVER_URL}"
+    wheel_url = f"{GAMES_URL}/wheel.html?api={SERVER_URL}"
 
     keyboard = [
         [_cfg_btn("btn_games", web_app=WebAppInfo(url=games_url))],
